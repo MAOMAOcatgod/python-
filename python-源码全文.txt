@@ -1,0 +1,3068 @@
+﻿城市路网 · 汉密尔顿路径  ——  Python 源码全文
+==========================================================================
+只含 Python（后端 + 算法），不含模板 / 前端 / 启动脚本
+运行：.venv\Scripts\python.exe app.py  →  http://127.0.0.1:8000
+==========================================================================
+
+
+##########################################################################
+# app.py    （381 行）
+##########################################################################
+# -*- coding: utf-8 -*-
+"""
+城市地图 → 路网识别 → 汉密尔顿路径 / 回路    网站后端（Flask）
+
+接口
+  GET  /                 页面
+  GET  /api/health       健康检查
+  GET  /api/samples      内置示例列表
+  GET  /api/demo         直接跑内置示例图：?name=grid|deadend|night|tile|campus
+  POST /api/analyze      上传图片 → 识别路网（multipart/form-data）
+  POST /api/solve        对最近一次识别的图求解（JSON）
+
+所有接口返回 {"ok": bool, ...}；失败时带 error 字段和 4xx 状态码。
+"""
+from __future__ import annotations
+
+import base64
+import os
+import time
+import uuid
+
+import numpy as np
+from flask import Flask, jsonify, render_template, request
+
+from core import DEFAULTS, graph as gmod, hamilton, pixelgraph
+from core import analyze_image
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ASSET_V = "v20-20261207"          # 改了前端资源就改这个，避免浏览器吃旧缓存
+STORE_LIMIT = 12                 # 内存里最多留几份识别结果
+MAX_UPLOAD_MB = 24
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
+app.config["JSON_AS_ASCII"] = False
+
+# 示例图 + 各自的识别参数覆盖（示例是造出来的，参数可以给得激进一点）
+SAMPLES = {
+    "grid": ("demo_grid.png", {}),
+    "deadend": ("demo_deadend.png", {}),
+    "night": ("demo_night.png", {}),
+}
+
+STORE: dict[str, dict] = {}
+
+# 每种图型一套推荐参数：界面上只选图型，细节由这里兜住
+TYPE_PRESETS = {
+    "line":  {"close_k": 3, "min_comp_px": 150, "spur_len": 12, "snap": 9.0,  "short_edge": 0.0,  "border_trim": 0.0},
+    "tile":  {"close_k": 9, "min_comp_px": 400, "spur_len": 28, "snap": 14.0, "short_edge": 0.0,  "border_trim": 10.0},
+    "white": {"close_k": 3, "min_comp_px": 150, "spur_len": 12, "snap": 8.0,  "short_edge": 60.0, "border_trim": 6.0},
+    "color": {"close_k": 3, "min_comp_px": 60,  "spur_len": 14, "snap": 8.0,  "short_edge": 0.0,  "border_trim": 0.0},
+}
+
+
+# --------------------------------------------------------------------------- 参数
+def _num(form, key, default, cast=float):
+    raw = form.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        return cast(float(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def _analyze_params(form) -> dict:
+    """表单 → 识别参数。先看图型套预设，再让显式传参覆盖（API 直接调用时用得上）"""
+    itype = (form.get("image_type") or DEFAULTS["image_type"]).lower()
+    p = dict(DEFAULTS)
+    p["image_type"] = itype
+    p.update(TYPE_PRESETS.get(itype, {}))
+    p.update({
+        "max_side": int(_num(form, "max_side", DEFAULTS["max_side"])),
+        "polarity": (form.get("polarity") or DEFAULTS["polarity"]).lower(),
+        "close_k": int(_num(form, "close_k", p["close_k"])),
+        "spur_len": int(_num(form, "spur_len", p["spur_len"])),
+        "min_comp_px": int(_num(form, "min_comp_px", p["min_comp_px"])),
+        "snap": _num(form, "snap", p["snap"]),
+        "max_nodes": int(_num(form, "max_nodes", DEFAULTS["max_nodes"])),
+        "short_edge": _num(form, "short_edge", p["short_edge"]),
+        "gap_bridge": _num(form, "gap_bridge", p.get("gap_bridge", DEFAULTS["gap_bridge"])),
+        "border_trim": _num(form, "border_trim", p.get("border_trim", DEFAULTS["border_trim"])),
+        "white_delta": int(_num(form, "white_delta", DEFAULTS["white_delta"])),
+        "color_bridge": _num(form, "color_bridge", DEFAULTS["color_bridge"]),
+        "tile_thresh": _num(form, "tile_thresh", DEFAULTS["tile_thresh"]),
+        "tile_window": int(_num(form, "tile_window", DEFAULTS["tile_window"])),
+        "keep_largest": (form.get("keep_largest", "1") in ("1", "true", "on")),
+    })
+    return p
+
+
+def _want_auto_nodes() -> bool:
+    """默认不让后端自动布点：路只画出来，路口由用户自己点。传 auto_nodes=1 才恢复自动布点。"""
+    return (request.args.get("auto_nodes") or request.form.get("auto_nodes")
+            or "0").lower() in ("1", "true", "on", "yes")
+
+
+# --------------------------------------------------------------------------- 存取
+def _register(result: dict) -> str:
+    """把一次识别结果存进内存，返回 token 供求解复用"""
+    token = uuid.uuid4().hex[:16]
+    adj = gmod.build_adj(len(result["nodes"]), result["edges"])
+    STORE[token] = {
+        "nodes": result["nodes"],
+        "edges": result["edges"],
+        "adj": adj,
+        "diag": gmod.diagnose(len(result["nodes"]), adj),
+        "meta": result["meta"],
+        "skel": result.get("_skel"),
+        "roads": result.get("roads") or [],
+        "points": [],
+        "at": time.time(),
+    }
+    while len(STORE) > STORE_LIMIT:                 # 简单的先进先出淘汰
+        STORE.pop(next(iter(STORE)))
+    return token
+
+
+def _coverage_hint(nodes: list, meta: dict):
+    """只在图面一小角认出道路 → 提示算法可能选错了"""
+    if not nodes or not meta.get("width"):
+        return None
+    xs = [n["x"] for n in nodes]
+    ys = [n["y"] for n in nodes]
+    area = max(1.0, (max(xs) - min(xs)) * (max(ys) - min(ys)))
+    frac = area / float(meta["width"] * meta["height"])
+    if frac < 0.25:
+        return (f"只在图面 {int(frac * 100)}% 的范围里认出了道路，通常是算法和这张图不匹配；"
+                "把「图像类型」切到「自动」再试一次")
+    return None
+
+
+def _payload(token: str, result: dict, with_nodes: bool = True, **extra):
+    """默认按"用户自己点路口"返回：只给道路折线，结点为空。"""
+    body = {
+        "ok": True,
+        "token": token,
+        "nodes": result["nodes"] if with_nodes else [],
+        "edges": result["edges"] if with_nodes else [],
+        "meta": result["meta"],
+        "diag": STORE[token]["diag"] if with_nodes else gmod.diagnose(0, {}),
+        "roads": STORE[token].get("roads") or [],
+        "points": STORE[token].get("points") or [],
+        "auto_nodes": len(result["nodes"]),
+        "user_nodes": with_nodes,
+    }
+    body.update(extra)
+    return jsonify(body)
+
+
+# --------------------------------------------------------------------------- 路由
+@app.get("/")
+def index():
+    return render_template("index.html", asset_v=ASSET_V)
+
+
+@app.get("/api/health")
+def api_health():
+    return jsonify(ok=True, app="city-hamilton", version="2.0", samples=list(SAMPLES))
+
+
+@app.after_request
+def _no_store(resp):
+    """接口结果不缓存：改了示例图 / 参数后刷新就能看到，不用清浏览器缓存"""
+    if request.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/api/samples")
+def api_samples():
+    """示例列表（顺带告诉前端每张示例适合哪种图）"""
+    return jsonify(ok=True, samples=[
+        {"name": k, "hint": (v[1].get("image_type") or "自动")} for k, v in SAMPLES.items()
+    ])
+
+
+@app.get("/api/demo")
+def api_demo():
+    name = (request.args.get("name") or "grid").lower()
+    fname, overrides = SAMPLES.get(name, SAMPLES["grid"])
+    path = os.path.join(BASE_DIR, "samples", fname)
+    if not os.path.exists(path):
+        return jsonify(ok=False, error="示例图不存在，先运行 samples/make_samples.py 生成"), 404
+    params = dict(DEFAULTS)
+    params.update({"max_side": 1100, "spur_len": 14, "min_comp_px": 200,
+                   "snap": 12, "max_nodes": 0})
+    params.update(overrides)
+    try:
+        result = analyze_image(path, params)
+    except Exception as exc:
+        return jsonify(ok=False, error=f"示例识别失败：{exc}"), 400
+    token = _register(result)
+    return _payload(token, result, with_nodes=_want_auto_nodes(), demo=name)
+
+
+@app.post("/api/analyze")
+def api_analyze():
+    file = request.files.get("image")
+    if file is None or file.filename == "":
+        return jsonify(ok=False, error="没有收到图片文件"), 400
+    try:
+        result = analyze_image(file.stream, _analyze_params(request.form))
+    except Exception as exc:                        # 识别失败的原因要透给前端
+        return jsonify(ok=False, error=f"识别失败：{exc}"), 400
+    if not result["meta"].get("skeleton_px"):
+        return jsonify(ok=False, error="没有识别到道路：换一张更清晰的图，或手动指定图像类型"), 400
+    token = _register(result)
+    hint = _coverage_hint(result["nodes"], result["meta"])
+    return _payload(token, result, with_nodes=_want_auto_nodes(), hint=hint)
+
+
+@app.post("/api/nodes")
+def api_nodes():
+    """
+    用户点选路口 → 路网。
+
+    前端只把"点了哪些位置"传上来，真正连哪条路由后端在骨架上算：
+    每个点吸附到最近的骨架上，再沿骨架做多源 BFS，两个点碰头处就切成一条路段。
+    这样点几个点就有几个路口，路段永远沿着识别出来的路走。
+    """
+    data = request.get_json(silent=True) or {}
+    token = data.get("token")
+    if token not in STORE:
+        return jsonify(ok=False, error="会话已过期，请重新识别路网"), 400
+    g = STORE[token]
+    skel = g.get("skel")
+    if not skel:
+        return jsonify(ok=False, error="这张图没有骨架数据，请重新识别一次"), 400
+
+    raw = data.get("points") or []
+    pts = []
+    for p in raw:
+        if isinstance(p, (list, tuple)) and len(p) == 2:
+            try:
+                pts.append([float(p[0]), float(p[1])])
+            except (TypeError, ValueError):
+                continue
+    tol = max(2.0, min(60.0, float(data.get("tol") or 16.0)))
+
+    w, h = int(skel["w"]), int(skel["h"])
+    bits = np.unpackbits(np.frombuffer(base64.b64decode(skel["bits"]), dtype=np.uint8))
+    arr = bits[: w * h].reshape(h, w).astype(bool)
+
+    res = pixelgraph.build(arr, pts, tol, (skel.get("ox") or 0, skel.get("oy") or 0))
+    adj = gmod.build_adj(len(res["nodes"]), res["edges"])
+    g["nodes"] = res["nodes"]
+    g["edges"] = res["edges"]
+    g["adj"] = adj
+    g["diag"] = gmod.diagnose(len(res["nodes"]), adj)
+    g["points"] = pts
+
+    return jsonify(ok=True, token=token, nodes=res["nodes"], edges=res["edges"],
+                   diag=g["diag"], snapped=res["snapped"], dropped=res["dropped"],
+                   points=pts)
+
+
+@app.post("/api/solve")
+def api_solve():
+    data = request.get_json(silent=True) or {}
+    token = data.get("token")
+    if token not in STORE:
+        return jsonify(ok=False, error="会话已过期，请重新识别路网"), 400
+    g = STORE[token]
+    want = str(data.get("want") or "auto").lower()
+    mode = str(data.get("mode") or "auto").lower()
+    limit = max(0.2, min(30.0, float(data.get("time_limit") or 5.0)))
+    start = data.get("start")
+    start = int(start) if isinstance(start, (int, float)) and 0 <= int(start) < len(g["nodes"]) else None
+
+    if data.get("all"):
+        # 全部解：把能走出来的回路/路径都列出来（有上限，避免密集路网上搜爆）
+        want_all = "cycle" if want in ("cycle", "auto") else "path"
+        cap = max(1, min(400, int(data.get("limit") or 60)))
+        solver = hamilton.HamiltonSolver(len(g["nodes"]), g["adj"])
+        got = solver.all_solutions(closed=(want_all == "cycle"), limit=cap,
+                                   time_limit=limit, start=start)
+        sols = []
+        for i, od in enumerate(got["solutions"]):
+            closed_i = bool(want_all == "cycle")
+            sols.append({
+                "i": i,
+                "order": od,
+                "closed": closed_i,
+                "geometry": _route_geometry(g, od, closed_i),
+                "invalid": _verify_order(g, od, closed_i) if od else None,
+            })
+        res = {
+            "all": True, "kind": want_all, "closed": bool(want_all == "cycle"),
+            "count": len(sols), "capped": got["capped"], "timed_out": got["timed_out"],
+            "complete": got["complete"], "solutions": sols,
+            "mode": "exact", "proven": got["complete"], "elapsed": 0.0,
+            "expansions": solver.expansions, "diag": g["diag"], "order": [],
+        }
+        res["message"] = (
+            (f"共找到 {len(sols)} 条{('回路' if want_all == 'cycle' else '路径')}"
+             + ("（已达上限，可能还有更多）" if got["capped"] else
+                ("（时间到，可能还有更多）" if got["timed_out"] else "（已穷尽，就这些）")))
+            if sols else
+            ("已穷尽搜索：该路网不存在汉密尔顿" + ("回路" if want_all == "cycle" else "路径")))
+        return jsonify(ok=True, result=res)
+
+    res = hamilton.solve(len(g["nodes"]), g["adj"], want=want, mode=mode,
+                         time_limit=limit, seed=int(data.get("seed") or 0), start=start)
+    order = res.get("order") or []
+    bad = _verify_order(g, order, bool(res.get("closed"))) if order else None
+    if bad:
+        res["invalid"] = bad
+    res["geometry"] = _route_geometry(g, order, res.get("closed"))
+    res["diag"] = g["diag"]
+    return jsonify(ok=True, result=res)
+
+
+def _verify_order(g: dict, order: list, closed: bool) -> str | None:
+    """
+    校验求解器给回的结点序列真的是"一条汉密尔顿路径"：
+      · 每个路口恰好出现一次（不重复 = 不会重复走边）
+      · 相邻两个路口之间确实有路段
+    返回 None 表示通过；否则返回人类可读的原因。
+    """
+    n = len(g["nodes"])
+    if len(set(order)) != len(order):
+        dup = [v for v in set(order) if order.count(v) > 1]
+        return f"结果里路口重复出现：{dup[:5]}"
+    if len(order) != n:
+        return f"结果只经过 {len(order)}/{n} 个路口，不是完整路径"
+    pairs = set()
+    for e in g["edges"]:
+        pairs.add((e["u"], e["v"]))
+        pairs.add((e["v"], e["u"]))
+    for i in range(len(order) - 1):
+        if (order[i], order[i + 1]) not in pairs:
+            return f"相邻路口 {order[i]} → {order[i + 1]} 之间没有路段"
+    if closed and len(order) > 2 and (order[-1], order[0]) not in pairs:
+        return f"回路缺口：{order[-1]} → {order[0]} 之间没有路段"
+    return None
+
+
+def _route_geometry(g: dict, order: list, closed: bool):
+    """
+    结点序列 → 沿着真实道路走的折线（不是简单把点连起来）。
+
+    两个坑：
+      · 同一对路口之间可能有好几条路段（两条路绕成一个环，两端却接在同一对路口上）。
+        以前用 {(u,v): pts} 存，后写的把先写的覆盖掉，于是路线永远画在"最后一条"上，
+        看起来就像走了同一条边两遍、或者拐错了弯。改成按 pair 存列表，画的时候挑
+        接得上的那一条。
+      · 万一 pair 找不到（理论上不该有），以前直接用两点直线兜底，那会凭空画出一条
+        穿街区的假路。现在改成跳过这一段，并在返回值里报出来。
+    """
+    if not order:
+        return {"points": [], "stops": [], "missing": 0, "parallel": 0}
+    edge_map: dict[tuple, list] = {}
+    for e in g["edges"]:
+        edge_map.setdefault((e["u"], e["v"]), []).append(e["pts"])
+        edge_map.setdefault((e["v"], e["u"]), []).append(list(reversed(e["pts"])))
+    parallel = sum(1 for k in edge_map if len(edge_map[k]) > 1 and k[0] < k[1])
+
+    seq = list(order) + ([order[0]] if closed and len(order) > 1 else [])
+    points = []
+    missing = 0
+    for i in range(len(seq) - 1):
+        cands = edge_map.get((seq[i], seq[i + 1])) or []
+        if not cands:
+            missing += 1
+            continue
+        if len(cands) > 1 and points:
+            # 多条平行路段：挑起点离上一段末尾最近的那条，保证画面是连续的
+            lx, ly = points[-1]
+            cands = sorted(cands, key=lambda q: (q[0][0] - lx) ** 2 + (q[0][1] - ly) ** 2)
+        pts = cands[0]
+        points.extend(pts[1:] if points else pts)
+    stops = [{"id": v, "x": g["nodes"][v]["x"], "y": g["nodes"][v]["y"]} for v in seq]
+    return {"points": points, "stops": stops, "missing": missing, "parallel": parallel}
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8000"))
+    print(f" * 城市路网汉密尔顿  v2  ->  http://127.0.0.1:{port}")
+    app.run(host="127.0.0.1", port=port, debug=False, threaded=True)
+
+
+##########################################################################
+# cli.py    （83 行）
+##########################################################################
+# -*- coding: utf-8 -*-
+"""
+命令行版：不启动网页也能跑识别 + 求解，方便写实验报告时批量出结果。
+
+  python cli.py 图片路径 [--type auto|line|tile|white|color] [--want cycle|path]
+                          [--mode auto|exact|heuristic] [--out 输出图.png]
+"""
+from __future__ import annotations
+
+import argparse
+
+from core import DEFAULTS, analyze_image, graph as gmod, hamilton
+
+
+def main():
+    ap = argparse.ArgumentParser(description="城市路网识别 + 汉密尔顿路径")
+    ap.add_argument("image", help="图片路径")
+    ap.add_argument("--type", default="auto", choices=["auto", "line", "tile", "white", "color"])
+    ap.add_argument("--want", default="auto", choices=["auto", "cycle", "path"])
+    ap.add_argument("--mode", default="auto", choices=["auto", "exact", "heuristic"])
+    ap.add_argument("--max-nodes", type=int, default=0)
+    ap.add_argument("--short-edge", type=float, default=0)
+    ap.add_argument("--border-trim", type=float, default=0)
+    ap.add_argument("--time", type=float, default=5.0)
+    ap.add_argument("--start", type=int, default=None, help="指定起点路口编号（默认由求解器挑）")
+    ap.add_argument("--out", default="", help="把识别结果画到这张图上（留空则不输出）")
+    args = ap.parse_args()
+
+    p = dict(DEFAULTS)
+    p.update({"image_type": args.type, "max_nodes": args.max_nodes,
+              "short_edge": args.short_edge, "border_trim": args.border_trim})
+    res = analyze_image(args.image, p)
+
+    n = len(res["nodes"])
+    adj = gmod.build_adj(n, res["edges"])
+    diag = gmod.diagnose(n, adj)
+
+    used = res["meta"].get("image_type_used") or args.type
+    print(f"识别算法    : {used}")
+    print(f"路口 / 路段 : {n} / {len(res['edges'])}")
+    print(f"连通块      : {diag['component_count']}（最大 {diag['largest_component']}）")
+    print(f"割点 / 度1  : {diag['articulation_count']} / {diag['degree_one']}")
+    print(f"回路可能    : {diag['cycle_possible']}  {diag['cycle_reason']}")
+    print(f"路径可能    : {diag['path_possible']}  {diag['path_reason']}")
+
+    sol = hamilton.solve(n, adj, want=args.want, mode=args.mode, time_limit=args.time,
+                         start=args.start)
+    print(f"求解        : {sol['kind']}  覆盖 {sol['coverage']}/{n}  "
+          f"{sol['elapsed']:.2f}s  {sol['message']}")
+    if sol.get("order"):
+        print("顺序        : " + " → ".join(str(v) for v in sol["order"]))
+
+    if args.out:
+        _draw(args.image, res, sol, args.out)
+        print(f"结果图      : {args.out}")
+
+
+def _draw(image_path: str, res: dict, sol: dict, out: str):
+    """把识别出的路网和求解路线叠在原图上"""
+    from PIL import Image, ImageDraw
+
+    img = Image.open(image_path).convert("RGB")
+    w, h = res["meta"]["width"], res["meta"]["height"]
+    if img.size != (w, h):
+        img = img.resize((w, h), Image.LANCZOS)
+    d = ImageDraw.Draw(img)
+    for e in res["edges"]:
+        d.line([tuple(q) for q in e["pts"]], fill=(56, 189, 248), width=2)
+    for nd in res["nodes"]:
+        r = 3
+        d.ellipse([nd["x"] - r, nd["y"] - r, nd["x"] + r, nd["y"] + r],
+                  fill=(244, 63, 94) if nd["deg"] == 1 else (56, 189, 248))
+    order = sol.get("order") or []
+    if order:
+        seq = order + ([order[0]] if sol.get("closed") else [])
+        pts = [[res["nodes"][v]["x"], res["nodes"][v]["y"]] for v in seq]
+        d.line([tuple(q) for q in pts], fill=(34, 197, 94), width=3)
+    img.save(out)
+
+
+if __name__ == "__main__":
+    main()
+
+
+##########################################################################
+# core/__init__.py    （18 行）
+##########################################################################
+# -*- coding: utf-8 -*-
+"""
+核心算法包
+
+  config    参数默认值
+  morph     形态学 / 骨架（纯 numpy）
+  masks     道路像素提取（四种图各一套）
+  network   像素路网 → 图结构
+  pipeline  识别主流程（含算法自动选择）
+  graph     图论先验判定
+  hamilton  汉密尔顿求解
+"""
+from . import graph, hamilton
+from .config import DEFAULTS
+from .pipeline import analyze_image
+
+__all__ = ["analyze_image", "DEFAULTS", "graph", "hamilton"]
+
+
+##########################################################################
+# core/config.py    （26 行）
+##########################################################################
+# -*- coding: utf-8 -*-
+"""识别参数的默认值（前端/命令行可以逐项覆盖）"""
+
+DEFAULTS = {
+    "max_side": 1280,      # 工作分辨率长边上限（越大越精细也越慢）
+    "image_type": "auto",  # auto=自动挑算法 / line=黑白线划图 / tile=彩色瓦片截图 / color=彩色线条
+    "polarity": "auto",    # auto / dark（深色为路） / light（浅色为路）
+    "close_k": 3,          # 闭运算核大小，用来补断缝
+    "spur_len": 12,        # 毛刺长度阈值（像素），短于此的支路会被剪掉
+    "min_comp_px": 150,    # 一个道路连通块至少要这么多像素，否则当作噪声
+    "snap": 9,             # 结点合并半径（像素），解决骨架交叉处的碎结点
+    "max_nodes": 60,       # 子图节点上限，0 表示不裁剪
+    "keep_largest": True,  # 是否只保留最大连通片
+    "tile_window": 21,     # 瓦片模式：白顶帽的窗口尺寸（要大于最宽的道路）
+    "tile_thresh": 8,      # 瓦片模式：顶帽响应阈值，越小抓得越多
+    "tile_block": 15,      # 瓦片模式：厚度超过该值的实心块视为 UI/文字，剔除
+    "color_chroma": 45,    # 彩色线条模式：饱和度阈值（max-min 大于它才算"有颜色的线"）
+    "color_block": 11,     # 彩色线条模式：厚度超过该值的彩色块（彩色地块/建筑）剔除
+    "color_bridge": 30,    # 彩色线条模式：两个断头端点相距小于它就连起来（补被文字盖住的路）
+    "color_close": 9,      # 彩色线条模式：闭运算核，用来搭桥补 1~8px 的断口
+    "white_delta": 5,      # 白色路网模式：把"最亮值往下 delta 级"当作白色路面（浅灰底+纯白道路）
+    "short_edge": 0,       # 短边合并阈值（px）：0=不合并；白路模式默认 40，用来把被切开的十字路口并回去
+    "border_trim": 0,      # 边界裁剪（px）：0=不裁剪；调大后把贴着图像边缘的断头路剪掉（截图常见）
+    "gap_bridge": 16,      # 断口搭桥（px）：两个断头端点距离小于它就接回去（补被文字/图标盖断的路），0=关
+}
+
+
+##########################################################################
+# core/pipeline.py    （486 行）
+##########################################################################
+# -*- coding: utf-8 -*-
+"""识别主流程：参数默认值、算法自动选择、极性自动选择、整条流水线的编排。"""
+import base64
+import io
+
+import numpy as np
+from PIL import Image, ImageFilter, ImageOps
+
+from .config import DEFAULTS
+from .morph import (_box_max_f, _box_min_f, _box_max, _box_min, _UF, skeletonize, _degree_map, _prune_spurs, _drop_blobs, _drop_frame)
+from .masks import (_otsu, _map_region, _tile_road_mask, _white_road_mask, _color_mask, _cut_colored)
+from .pixelgraph import _drop_slivers, _split_shared_stretches
+from .network import (_trace, _simplify, _contract_short, _trim_border, _bridge_ends, _subgraph, _reindex, _largest_component, _components, _adj_of, _count_components)
+
+def _road_score(res: dict) -> float:
+    """
+    给一次识别结果打分：路网总长度（像素），但"切到整张图"的方案要重罚。
+
+    真路网的像素占比通常在 2%~30%；如果某个二值化方案把 60% 以上的像素都当成了路，
+    那它切到的其实是底色/整片地面，骨架会变成一张乱七八糟的网，长度虚高。
+    """
+    score = sum(e["len"] for e in res["edges"])
+    ratio = float(res["meta"].get("road_pixel_ratio") or 0.0)
+    if ratio > 0.6 or ratio < 0.002:
+        score *= 0.15
+    return score
+
+
+def _auto_candidates(rgb: np.ndarray, gray: np.ndarray) -> list[str]:
+    """auto 模式先判断这张图像哪种图，避免每次都把三种算法全跑一遍"""
+    cands = ["line"]
+    a = rgb.astype(np.int16)
+    chroma = a.max(axis=2) - a.min(axis=2)
+    colored = chroma > 45
+    frac_color = float(colored.mean())
+    if frac_color > 0.004:                            # 有超过 0.4% 的彩色像素 → 可能有彩色线条
+        # 但这不一定是"彩色道路"：浅色底图上，每条白路的两侧都有一圈淡蓝/淡青的
+        # 抗锯齿描边，它比底色亮得多。按彩色去认，就会沿每条路的两边各描一条，
+        # 画出来正好是"一条路两条线、贴着街区块边走"。
+        # 判别：这些彩色像素 ① 几乎和底色一样亮 ② 细到开运算就没了 → 是描边，不是路。
+        light = float(gray[colored].mean()) > 165
+        solid = _box_max(_box_min(colored, 3), 3)
+        thin = float(solid.mean()) < 0.4 * max(frac_color, 1e-9)
+        if not (light and thin):
+            cands.append("color")
+    if float(gray.mean()) > 190:                      # 浅色底 → 可能是瓦片地图
+        cands.append("tile")
+        # 浅底 + 一层"纯白"薄结构（占比 2%~45%）→ 白色路网（Google 浅色底图）
+        frac_white = float((gray >= int(gray.max()) - 5).mean())
+        if 0.02 <= frac_white <= 0.45:
+            cands.append("white")
+    return cands
+
+
+def _white_is_thin(gray: np.ndarray, p: dict) -> bool:
+    """
+    "纯白的那一层"是不是一条**细长的路网**（而不是白色建筑、白色广场这种成片的东西）。
+
+    做法：取白掩膜，反复腐蚀。真正的路只有十几像素宽，腐蚀十几下就没了；
+    白色的成片区域（楼顶、广场、UI 面板）腐蚀完还剩一大片。
+    """
+    m = _white_road_mask(gray, p)
+    frac = float(m.mean())
+    if not (0.004 < frac < 0.40):
+        return False
+    er = m
+    for _ in range(7):                 # 每次腐蚀 1px，7 次 ≈ 减掉 14px 总宽
+        er = _box_min(er, 3)
+        if not er.any():
+            return True
+    return float(er.mean()) < 0.25 * frac
+
+
+def _auto_analyze(source, p: dict) -> dict:
+    """
+    auto 模式：把候选算法各跑一遍，谁认出来的路网"最长、最连贯"就用谁。
+
+    评分就用路网总长度（像素）：真路网一定是这张图里最长的细长结构，
+    文字、图块、UI 噪声都被连通块过滤和毛刺剪除掐掉了，长度不会虚高。
+    例外：彩色线条模式只要不差太多（≥60%）就优先选它，因为它认的是线中心，
+    不会像瓦片模式那样沿着道路两边各描一条、来回抖。
+    """
+    # 文件流只能读一次，先全读进内存再重复用（路径则原样传）
+    if hasattr(source, "read"):
+        data = source.read()
+    elif isinstance(source, (bytes, bytearray)):
+        data = bytes(source)
+    else:
+        data = None
+
+    def _fresh():
+        return io.BytesIO(data) if data is not None else source
+
+    results = []
+    probe_gray, probe_rgb = _load_gray_rgb(_fresh())
+    if p.get("auto_crop", 1):                 # 先抠掉截图外壳，再判断该用哪种算法
+        region = _map_region(probe_gray)
+        if region:
+            l, t, r_, b_ = region
+            probe_rgb = probe_rgb[t:b_, l:r_]
+            probe_gray = probe_gray[t:b_, l:r_]
+    for mode in _auto_candidates(probe_rgb, probe_gray):
+        q = dict(p)
+        q["image_type"] = mode
+        # 边界裁剪放到"选完算法"之后再做，否则谁被剪得多谁吃亏，选型会被带偏
+        q["border_trim"] = 0
+        try:
+            r = analyze_image(_fresh(), q)
+        except Exception:
+            continue
+        results.append((_road_score(r), mode, r))
+    if not results:
+        raise ValueError("自动模式把三种算法都试过了，都没认出道路；"
+                         "请手动指定图像类型并调整参数")
+
+    best_len = max(r[0] for r in results)
+    pick = max(results, key=lambda r: r[0])
+    # 彩色线条最贴合"用户眼里的路"：它认的是线的中心，
+    # 而瓦片模式会把白色建筑边缘、路面高光也当成路，画出来到处乱跑。
+    # 所以只要彩色线条认出的路网够像样（≥6 段、长度不低于最优的 40%），就优先用它。
+    for score, mode, r in results:
+        if mode == "color" and len(r["edges"]) >= 6 and score >= 0.4 * best_len:
+            pick = (score, mode, r)
+            break
+    # "纯白路网"排在第二档：如果这张图的白掩膜确实是一条细长的路网，
+    # 那它认出来的就是一整条路面，比 line（Otsu 会把街区描边当成路，沿路两侧各描一条）
+    # 和 tile（双顶帽会贴着路沿跑）都更接近人眼看到的"一条路"。
+    # 长度只要不差太多（≥45%）就优先。
+    if pick[1] != "color":
+        for score, mode, r in results:
+            if mode == "white" and score >= 0.45 * best_len and _white_is_thin(probe_gray, p):
+                pick = (score, mode, r)
+                break
+
+    _, mode, res = pick
+    res["meta"]["image_type_used"] = mode
+    res["meta"]["auto_trials"] = {m: round(s) for s, m, _ in results}
+    pad = float(p.get("border_trim") or 0)
+    if pad <= 0 and mode in ("tile", "white"):
+        pad = 10.0 if mode == "tile" else 6.0   # 截图类图默认沿边界内缩，剪掉被截图截断的假断头
+    if pad > 0 and res["nodes"]:
+        # 注意：此时结点坐标已经还原到"原图坐标系"，边界尺寸也要用裁剪框的尺寸和位置，
+        # 否则用裁剪后的宽高去判边界，等于在图的左上方划一块空区，一个都剪不掉。
+        m = res["meta"]
+        crop = m.get("crop")
+        if crop:
+            ox_, oy_, bw, bh = crop
+        else:
+            ox_, oy_, bw, bh = 0, 0, int(m["width"]), int(m["height"])
+        trimmed = _trim_border({"nodes": res["nodes"], "edges": res["edges"]},
+                               int(bw), int(bh), pad, ox_, oy_)
+        res["nodes"], res["edges"] = trimmed["nodes"], trimmed["edges"]
+        res["meta"]["border_trimmed"] = pad
+        res["meta"]["node_count"] = len(res["nodes"])
+        res["meta"]["edge_count"] = len(res["edges"])
+    return res
+
+
+def _auto_polarity(source, p: dict) -> dict:
+    """
+    极性自动：把"深色是路"和"浅色是路"各跑一遍，选路网总长度大的那个。
+
+    只看"哪一类像素少"是不行的：浅色瓦片底图上，道路是亮的、建筑阴影和文字是暗的，
+    暗像素永远更少，于是会切到阴影和文字上，只认出角落里一小段。
+    """
+    if hasattr(source, "read"):
+        data = source.read()
+    elif isinstance(source, (bytes, bytearray)):
+        data = bytes(source)
+    else:
+        data = None
+
+    def _fresh():
+        return io.BytesIO(data) if data is not None else source
+
+    best = None
+    for pol in ("light", "dark"):
+        q = dict(p)
+        q["polarity"] = pol
+        try:
+            r = analyze_image(_fresh(), q)
+        except Exception:
+            continue
+        score = _road_score(r)
+        if best is None or score > best[0]:
+            best = (score, r)
+    if best is None:
+        raise ValueError("两种极性都没认出道路，请手动指定「阈值极性」或调小「最小路段长度」")
+    res = best[1]
+    res["meta"]["polarity_auto"] = True
+    return res
+
+
+def _load_gray_rgb(source):
+    """只为了 auto 模式做判断：把图读成 (灰度, RGB) 两个数组"""
+    if isinstance(source, (bytes, bytearray)):
+        source = io.BytesIO(source)
+    img = Image.open(source) if not isinstance(source, Image.Image) else source
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    return np.array(img.convert("L"), dtype=np.uint8), np.array(img, dtype=np.uint8)
+
+
+def _mask_overlay_b64(roads: np.ndarray, skel: np.ndarray,
+                      full_w: int, full_h: int, ox: int, oy: int,
+                      max_side: int = 900) -> str:
+    """
+    把"识别到的路面"和"骨架"做成一张带透明度的 RGBA 叠加图，
+    坐标系与预览底图一致（裁过图的话按 ox/oy 贴回原位置）。
+
+    这里**只画路面**，不画骨架：骨架由前端当成一条矢量线画出来。
+    以前把 1px 骨架也烘到掩膜里，结果一条路看起来像"青色带 + 白色中线"两条平行线，
+    放大后更像两条路；而且投影/抽样会让白线断成虚线，更容易被误读。
+    路面用低透明度，只当"这块被认成路"的底色，路本身靠上面那条矢量线表达。
+
+    展示用的路面做了两件事：① 只保留骨架附近 7px 以内的部分——补断缝的闭运算
+    会在交叉口向外"炸"出三角尖刺，离中心线太远的都是这种毛刺；② 顺便把图例、
+    文字残渣这些和路网无关的小碎块一起筛掉。
+    """
+    band = _box_max(skel, 7) if skel.any() else np.zeros_like(roads)
+    show = roads & band
+
+    mh, mw = show.shape
+    overlay = np.zeros((full_h, full_w, 4), dtype=np.uint8)
+
+    road_band = np.zeros((full_h, full_w), dtype=bool)
+    y0, x0 = max(0, oy), max(0, ox)
+    y1, x1 = min(full_h, oy + mh), min(full_w, ox + mw)
+    if y1 > y0 and x1 > x0:
+        road_band[y0:y1, x0:x1] = show[y0 - oy:y1 - oy, x0 - ox:x1 - ox]
+
+    overlay[road_band] = (56, 189, 248, 120)     # 青蓝：路面（低透明度，只作底色）
+
+    out = Image.fromarray(overlay, mode="RGBA")
+    # 柔化一下边缘：生硬的像素边看起来像"路面两侧各有一条线"，模糊后整条路是一团光
+    out = out.filter(ImageFilter.GaussianBlur(1.6))
+    scale = min(1.0, max_side / float(max(out.size)))
+    if scale < 1.0:
+        out = out.resize((max(1, int(out.size[0] * scale)),
+                          max(1, int(out.size[1] * scale))), Image.NEAREST)
+    buf = io.BytesIO()
+    out.save(buf, format="PNG", optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def analyze_image(source, params: dict | None = None) -> dict:
+    """
+    source: 文件路径 / 文件对象 / bytes
+    返回路网图 + 预览图(base64) + 统计信息
+    """
+    p = dict(DEFAULTS)
+    if params:
+        p.update({k: v for k, v in params.items() if v is not None})
+
+    # 0. auto：先试几种算法，挑最好的（内部会回调本函数）
+    itype = str(p.get("image_type") or "line").lower()
+    if itype == "auto":
+        return _auto_analyze(source, p)
+    # 0.5 线划图的极性也自动：两种各跑一遍，谁认出来的路多算谁（内部会回调本函数）
+    if itype == "line" and str(p.get("polarity") or "auto").lower() == "auto":
+        return _auto_polarity(source, p)
+
+    # 1. 读图，统一转 RGB（彩色线条模式要看颜色），灰度图另外算
+    img = Image.open(source) if not isinstance(source, Image.Image) else source
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    orig_w, orig_h = img.size
+    scale = 1.0
+    max_side = int(p["max_side"])
+    if max(orig_w, orig_h) > max_side:
+        scale = max_side / float(max(orig_w, orig_h))
+        img = img.resize((max(1, int(orig_w * scale)), max(1, int(orig_h * scale))),
+                         Image.LANCZOS)
+    rgb = np.array(img, dtype=np.uint8)
+    gray = np.array(img.convert("L"), dtype=np.uint8)
+
+    # 1.5 截图里套着深色 UI：只在"地图区"里识别，否则 UI 边框会被当成一圈路
+    crop_off = (0, 0)
+    region = _map_region(gray) if p.get("auto_crop", 1) else None
+    if region:
+        left, top, right, bottom = region
+        rgb = rgb[top:bottom, left:right]
+        gray = gray[top:bottom, left:right]
+        crop_off = (left, top)
+    h, w = gray.shape
+
+    # 2. 二值化：线划图走 Otsu，彩色瓦片地图走白顶帽，彩色线条走饱和度
+    image_type = str(p.get("image_type") or "line").lower()
+    if image_type == "tile":
+        roads = _tile_road_mask(gray, p)
+        used_pol = "tile"
+        thr = int(p.get("tile_thresh") or 8)
+    elif image_type == "white":
+        roads = _cut_colored(_white_road_mask(gray, p), rgb, p)
+        used_pol = "white"
+        thr = int(gray.max()) - int(p.get("white_delta") or 5)
+    elif image_type == "color":
+        roads = _color_mask(rgb, p)
+        used_pol = "color"
+        thr = int(p.get("color_chroma") or 45)
+    else:
+        thr = _otsu(gray)
+        dark = gray <= thr
+        light = ~dark
+        pol = str(p["polarity"]).lower()
+        if pol == "dark":
+            roads, used_pol = dark, "dark"
+        elif pol == "light":
+            roads, used_pol = light, "light"
+        else:                                  # auto：占比更少的那一类通常是道路
+            if dark.mean() <= light.mean():
+                roads, used_pol = dark, "dark"
+            else:
+                roads, used_pol = light, "light"
+    # 2.5 截图外框：深色 UI 边 / 圆角面板会被切成"最长的一条路"，画出来是个横跨整张图的方框
+    roads = _drop_frame(roads)
+    ratio = float(roads.mean())
+
+    # 3. 闭运算补断缝
+    ck = int(p["close_k"])
+    if ck > 1:
+        roads = _box_min(_box_max(roads, ck), ck)
+
+    # 4. 细化成骨架
+    skel = skeletonize(roads)
+
+    # 5. 剪毛刺
+    skel = _prune_spurs(skel, int(p["spur_len"]))
+
+    # 6. 连通块过滤：太小的一律当作噪声（文字、图例、指北针）
+    pix = np.flatnonzero(skel.ravel())
+    if pix.size == 0:
+        raise ValueError("没有在图片中检测到任何道路。"
+                         "如果是手机地图截图，请把「图像类型」切成“地图瓦片”；"
+                         "如果是线划图，试着手动指定明暗极性并调小「最小路段长度」")
+    idx_of = {int(v): i for i, v in enumerate(pix.tolist())}
+    uf = _UF(len(pix))
+    # 用 8 邻域建立像素连通关系（对角连接需排除"中间有正交像素"的冗余三角形）
+    ys, xs = np.divmod(pix, w)
+    pix_set = set(pix.tolist())
+    for i in range(len(pix)):
+        y, x = int(ys[i]), int(xs[i])
+        for dy, dx in ((0, 1), (1, -1), (1, 0), (1, 1)):
+            ny, nx = y + dy, x + dx
+            if 0 <= ny < h and 0 <= nx < w:
+                q = ny * w + nx
+                if q in pix_set:
+                    if dy and dx and ((y + dy) * w + x in pix_set or y * w + (x + dx) in pix_set):
+                        continue          # 对角冗余连接，跳过
+                    uf.union(i, idx_of[q])
+    comp_size: dict[int, int] = {}
+    for i in range(len(pix)):
+        root = uf.find(i)
+        comp_size[root] = comp_size.get(root, 0) + 1
+    min_px = max(2, int(p["min_comp_px"]))
+    keep_roots = {r for r, s in comp_size.items() if s >= min_px}
+    if not keep_roots:                     # 全都太碎就放宽，保留最大的一块
+        keep_roots = {max(comp_size, key=comp_size.get)}
+    keep_mask = np.zeros(h * w, dtype=bool)
+    for i, v in enumerate(pix.tolist()):
+        if uf.find(i) in keep_roots:
+            keep_mask[v] = True
+    skel &= keep_mask.reshape(h, w)
+
+    # 7. 像素图 → 结点/路段
+    nodes_raw, edges_raw = _trace(skel, w, h)
+    # 骨架折线原样留一份：前端只画"路"，路口由用户自己点
+    roads_lines = [e["pts"] for e in edges_raw]
+
+    # 8. 简化：合并近邻结点、去重边、收缩度 2 结点
+    graph = _simplify(nodes_raw, edges_raw, float(p["snap"]), w, h)
+
+    # 8.2 短边合并：把"被切成两个三岔"的十字路口并回一个四岔
+    short = float(p.get("short_edge") or 0)
+    if image_type == "white":
+        short = max(short, 60.0)          # 白路模式的默认值：路口在骨架上常被切成两个三岔，60px 以内并回去
+    if short > 1:
+        graph, contracted = _contract_short(graph, short)
+    else:
+        contracted = 0
+
+    # 8.3 一般路网的断口搭桥：被文字、图钉、图标盖断的地方，两端常常只差十几个像素。
+    #     要求两个端头大致朝彼此延伸（max_turn=65°），避免把两条平行断头横着连起来。
+    #     放在短边合并之后，免得刚接好的桥又被当作"短边"吞进一个结点里。
+    gap_bridged = 0
+    gap = float(p.get("gap_bridge") or 0)
+    if image_type != "color" and gap > 0:
+        graph, gap_bridged = _bridge_ends(graph, gap, max_turn=65)
+
+    # 8.5 彩色线条模式：被文字/图钉盖断的地方，用"端点搭桥"接回去
+    bridged = 0
+    if image_type == "color":
+        graph, bridged = _bridge_ends(graph, float(p.get("color_bridge") or 20))
+        # 被连通块过滤剩下来的"孤立点"（只有坐标、没有边）没有意义，删掉
+        alive = set()
+        for e in graph["edges"]:
+            alive.add(e["u"])
+            alive.add(e["v"])
+        if alive and len(alive) < len(graph["nodes"]):
+            order = sorted(alive)
+            idx = {old: new for new, old in enumerate(order)}
+            graph = {
+                "nodes": [dict(graph["nodes"][o], id=idx[o]) for o in order],
+                "edges": [{"u": idx[e["u"]], "v": idx[e["v"]], "pts": e["pts"],
+                           "len": e["len"], **({"bridged": True} if e.get("bridged") else {})}
+                          for e in graph["edges"]],
+            }
+
+    # 9. 保留最大连通片 + 子图裁剪
+    #    彩色线条模式例外：一条导航路线被文字盖断是常态，保留所有片段更接近原图
+    if p.get("keep_largest", True) and image_type != "color":
+        graph = _largest_component(graph)
+    stats = {
+        "components": _count_components(graph),
+        "bridged": bridged + gap_bridged,
+    }
+
+    # 9.4 细缝小环：路面上一道几像素的缝（斑马线、白分隔线、文字压痕）会让骨架裂成两股，
+    #     两股都成了路段，求解时就会"上去一趟、再从旁边下来"，看起来是同一条路走了两遍。
+    #     这里把"两端都挨着、中段也一路贴着"的两股合并成一条。
+    before_sliver = len(graph["edges"])
+    graph["edges"] = _drop_slivers(graph["edges"])
+    stats["slivers"] = before_sliver - len(graph["edges"])
+
+    # 9.45 共用段：路口点在死胡同尽头/岔口上方时，两条路段会把同一段路各走一遍，
+    #      画出来就是"原路退回"。这里在分开的地方补一个岔路口，把共有那段单独成一条路。
+    graph["nodes"], graph["edges"], shared = _split_shared_stretches(graph["nodes"], graph["edges"])
+    stats["shared"] = shared
+    # 9.5 边界裁剪：截图把边缘上的路截断了，留下的断头路会让"存在汉密尔顿路径"永远判否。
+    #     把贴着图像边界的路口连同它们的路剪掉，剩下的才是完整的内部街区。
+    pad = float(p.get("border_trim") or 0)
+    if pad > 0:
+        graph = _trim_border(graph, w, h, pad)
+        stats["border_trimmed"] = pad
+    max_nodes = int(p["max_nodes"] or 0)
+    if max_nodes and len(graph["nodes"]) > max_nodes:
+        graph = _subgraph(graph, max_nodes)
+        stats["truncated"] = True
+    else:
+        stats["truncated"] = False
+
+    # 1.6 如果刚才裁过图，把坐标整体挪回原图坐标系
+    ox, oy = crop_off
+    if ox or oy:
+        for nd in graph["nodes"]:
+            nd["x"] = round(nd["x"] + ox, 1)
+            nd["y"] = round(nd["y"] + oy, 1)
+        for e in graph["edges"]:
+            e["pts"] = [[q[0] + ox, q[1] + oy] for q in e["pts"]]
+        roads_lines = [[[q[0] + ox, q[1] + oy] for q in line] for line in roads_lines]
+
+    # 预览图（给前端当底图，坐标与图结构一一对应）
+    buf = io.BytesIO()
+    Image.fromarray(np.array(img.convert("L"), dtype=np.uint8)).save(buf, format="PNG", optimize=True)
+    image_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    # 路面掩膜 / 骨架叠加图：让前端能把"到底哪块被认成路"直接铺在底图上
+    mask_b64 = _mask_overlay_b64(roads, skel, int(img.size[0]), int(img.size[1]), ox, oy)
+
+    meta = {
+        "width": int(img.size[0]), "height": int(img.size[1]),
+        "crop": [ox, oy, w, h] if (ox or oy) else None,
+        "original_width": orig_w, "original_height": orig_h,
+        "scale": round(scale, 4),
+        "image_type": image_type,
+        "image_type_used": image_type,      # 手动指定类型时也要能报出来
+        "threshold": thr,
+        "polarity_used": used_pol,
+        "road_pixel_ratio": round(ratio, 4),
+        "skeleton_px": int(skel.sum()),
+        "components_raw": len(comp_size),
+        "components_kept": len(keep_roots),
+        "node_count": len(graph["nodes"]),
+        "edge_count": len(graph["edges"]),
+        "total_length": round(sum(e["len"] for e in graph["edges"]), 1),
+        "image_b64": image_b64,
+        "mask_b64": mask_b64,
+        "road_lines": len(roads_lines),
+        **stats,
+    }
+    # 骨架打包带上：用户点路口时后端要在这张骨架上算"两点之间的路怎么走"
+    skel_b64 = base64.b64encode(np.packbits(skel.reshape(-1)).tobytes()).decode("ascii")
+    return {
+        "nodes": graph["nodes"], "edges": graph["edges"], "meta": meta,
+        "roads": roads_lines,
+        "_skel": {"bits": skel_b64, "w": w, "h": h, "ox": ox, "oy": oy},
+    }
+
+
+##########################################################################
+# core/masks.py    （222 行）
+##########################################################################
+# -*- coding: utf-8 -*-
+"""道路像素提取：四种图各一套二值化方案（线划图 Otsu / 瓦片白顶帽 / 白色路网取最亮档 / 彩色线条看饱和度），
+外加"从截图里抠出地图区"的定位函数。"""
+import numpy as np
+from .morph import (_box_max_f, _box_min_f, _box_max, _box_min, _UF, skeletonize, _degree_map, _prune_spurs,
+                    _drop_blobs, _drop_compact, _drop_frame)
+
+def _otsu(gray: np.ndarray) -> int:
+    """经典 Otsu 大津法：在 0-255 直方图上找类间方差最大的阈值"""
+    hist = np.bincount(gray.ravel(), minlength=256).astype(np.float64)
+    total = hist.sum()
+    if total <= 0:
+        return 128
+    omega = np.cumsum(hist) / total                 # 前景累计概率
+    mu = np.cumsum(hist * np.arange(256)) / total   # 前景累计均值
+    mu_t = mu[-1]
+    denom = omega * (1.0 - omega)
+    denom[denom <= 1e-12] = 1e-12                   # 防止除零
+    sigma = (mu_t * omega - mu) ** 2 / denom        # 类间方差
+    return int(np.argmax(sigma))
+
+
+def _map_region(gray: np.ndarray) -> tuple[int, int, int, int] | None:
+    """
+    找"截图里的地图区"：手机/网页截图外面套着深色 UI，直接识别会把 UI 边框当成路。
+    这里先粗定位最大的一块浅色实心矩形（隔 4 像素采样，快且够准），只在地图区里识别。
+
+    返回 (left, top, right, bottom)；如果整张图本身就是地图（浅色区几乎铺满），返回 None。
+    """
+    h, w = gray.shape
+    step = 4
+    small = gray[::step, ::step]
+    bright = small > 200
+    if bright.mean() < 0.05:
+        return None
+    sh, sw = bright.shape
+    seen = np.zeros((sh, sw), dtype=bool)
+    best = None
+    ys, xs = np.nonzero(bright)
+    for y0, x0 in zip(ys.tolist(), xs.tolist()):
+        if seen[y0, x0]:
+            continue
+        stack = [(y0, x0)]
+        seen[y0, x0] = True
+        cnt = 0
+        ymin = ymax = y0
+        xmin = xmax = x0
+        while stack:
+            y, x = stack.pop()
+            cnt += 1
+            if y < ymin: ymin = y
+            if y > ymax: ymax = y
+            if x < xmin: xmin = x
+            if x > xmax: xmax = x
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    ny, nx = y + dy, x + dx
+                    if 0 <= ny < sh and 0 <= nx < sw and bright[ny, nx] and not seen[ny, nx]:
+                        seen[ny, nx] = True
+                        stack.append((ny, nx))
+        bw = xmax - xmin + 1
+        bh = ymax - ymin + 1
+        fill = cnt / float(bw * bh)
+        if fill > 0.85 and cnt > (best[0] if best else 0):
+            best = (cnt, xmin, ymin, bw, bh)
+    if not best:
+        return None
+    _, xmin, ymin, bw, bh = best
+    area = (bw * bh) / float(sh * sw)
+    if area > 0.85:                       # 浅色区几乎铺满 → 整张图就是地图，不用裁
+        return None
+    if area < 0.15:                        # 太小的浅色块多半是气泡/图片，不是全图地图
+        return None
+    left = max(0, xmin * step)
+    top = max(0, ymin * step)
+    right = min(w, (xmin + bw) * step)
+    bottom = min(h, (ymin + bh) * step)
+    if right - left < 40 or bottom - top < 40:
+        return None
+    return left, top, right, bottom
+
+
+def _tile_road_mask(gray: np.ndarray, p: dict) -> np.ndarray:
+    """
+    彩色瓦片地图（高德/百度/腾讯截图）的道路提取。
+
+    情况分两种，按"最亮的一档占多大面积"自动选：
+
+    ① 主流浅色底图（高德/百度街区块）：路面是**整幅图里唯一接近纯白**的区域
+       （255,255,255），街区/底图带一点蓝灰（225~245）。这时直接取最亮档，
+       得到的是**整条白色路面**这个宽带，骨架自然落在路中间。
+       以前硬用白顶帽，路面比结构元宽，顶帽只在靠描边的一条亮边上有响应，
+       骨架就长在路边上；一条路两侧各响应一次，就成了"两条平行路"。
+
+    ② 路面不白的情况（深色主题、彩色路面、饱和度高的瓦片）：退回双顶帽
+       ——白顶帽抓比周围亮的细结构，黑顶帽抓比周围暗的细结构（路两侧的描边），
+       并集后再闭运算缝成一条带。
+
+    最后都做一次形状过滤：紧凑的实心大块（UI 黑条、气泡、大号文字）才删。
+    """
+    g = gray.astype(np.float32)
+    bright = gray >= int(gray.max()) - 3
+    frac = float(bright.mean())
+    if 0.004 < frac < 0.30:                       # ① 白色路面
+        roads = bright
+        roads = _box_min(_box_max(roads, 3), 3)   # 补 1~2px 的白线断口
+        # 去掉"粗白块"：建筑、广场、湖面这种成片的白色区域不是路。
+        # 路是"窄而长"的走廊，开运算（先腐蚀后膨胀）只会留下粗块，减掉它即可。
+        k2 = int(p.get("tile_window") or 21) * 2 + 1
+        thick = _box_max(_box_min(roads, k2), k2)   # 开运算：只留粗块
+        roads = roads & ~thick
+        return _drop_compact(roads, fill=0.35, side_ratio=0.30)
+
+    k = int(p.get("tile_window") or 21)           # ② 双顶帽兜底
+    if k % 2 == 0:
+        k += 1
+    opening = _box_max_f(_box_min_f(g, k), k)     # 灰度开运算：抹掉细长亮结构
+    closing = _box_min_f(_box_max_f(g, k), k)     # 灰度闭运算：抹掉细长暗结构
+    top_hat = g - opening                          # 白顶帽：只剩下细亮结构
+    black_hat = closing - g                        # 黑顶帽：只剩下细暗结构（路两侧描边）
+    th = float(p.get("tile_thresh") or 8)
+    roads = (top_hat > th) | (black_hat > th)
+    roads = _drop_compact(roads, fill=0.35, side_ratio=0.30)
+    return roads
+
+
+def _cut_colored(mask: np.ndarray, rgb: np.ndarray, p: dict) -> np.ndarray:
+    """
+    把"彩色地块"（湖面、绿地、操场跑道、彩色文字）从路掩膜里扣掉。
+
+    这些地方本身不是路，但它们和底色交界处的一圈抗锯齿亮边是白的：
+        · 湖岸线、绿地边缘
+        · 操场跑道的白色分道线
+        · 蓝色地名文字外面那圈白描边
+    这些像素只有 1~2px 宽，骨架化以后就是一条条"横穿湖面/操场"的假路。
+    做法是把彩色区域往四周扩 2px（正好把贴边的白描边包进去）再减掉。
+
+    但**彩色只占大块**的情况才扣：有些地图的路面本身带一点淡蓝（白芯 + 蓝边），
+    这圈蓝色是路的抗锯齿边，不是地块。原来一刀切会把整条路连芯一起抹掉。
+    所以先做一次开运算把 1~2px 的彩色细边去掉，只有剩下的"成片彩色"
+    （湖、绿地、跑道、大号彩色文字）才扩边扣除。
+    """
+    a = rgb.astype(np.int16)
+    chroma = a.max(axis=2) - a.min(axis=2)
+    colored = chroma > int(p.get("white_chroma") or 24)
+    if not colored.any():
+        return mask
+    solid = _box_max(_box_min(colored, 3), 3)      # 去掉贴在路边上的彩色细边
+    solid = _drop_blobs(solid, 200)                # 只留成片的彩色地块
+    if not solid.any():
+        return mask
+    solid = _box_max(solid, 5)
+    return mask & ~solid
+
+
+def _white_road_mask(gray: np.ndarray, p: dict) -> np.ndarray:
+    """
+    纯白路网（Google/高德"浅色底图"放大到街区）的道路提取。
+
+    这类图的特点是：道路是纯白（255），街区是 235~245 的浅灰，两者只差十几级，
+    但**直方图上是分开的两个尖峰**——白顶帽在这里反而失效，因为路面比结构元宽，
+    顶帽响应只出现在路面边缘，骨架会长成一圈"描边 + 毛刺"。
+    所以直接取"最亮的那一档"：max − delta 以上都算路。
+    切多了（超过 45%）说明这张图不是这个类型，退回顶帽法。
+    """
+    delta = int(p.get("white_delta") or 5)
+    thr = int(gray.max()) - delta
+    roads = gray >= thr
+    frac = float(roads.mean())
+    if frac > 0.45:                     # 底色本身就白 → 不是"白路浅底"，换顶帽
+        return _tile_road_mask(gray, p)
+    if frac < 0.005:                    # 几乎没有纯白像素 → 放宽一点再试
+        roads = gray >= int(gray.max()) - 2 * delta
+    # 路面是有宽度的（几像素到十几像素），而地图上的"白线"噪声只有 1~2px：
+    #   · 湖岸、绿地、色块与底色之间的抗锯齿亮边
+    #   · 地名文字外面那圈白色描边（骨架化后会变成一堆小圈圈）
+    # 开运算（先腐蚀后膨胀）只留"有厚度"的结构，正好把这些 1px 细线去掉；
+    # 再闭一次把路面上被文字/图钉打断的 1~2px 缺口缝回来。
+    w = int(p.get("white_open") or 3)
+    if w % 2 == 0:
+        w += 1
+    if w > 1:
+        roads = _box_max(_box_min(roads, w), w)
+        roads = _box_min(_box_max(roads, 3), 3)
+    return _drop_blobs(roads, 60)
+
+
+def _color_mask(rgb: np.ndarray, p: dict) -> np.ndarray:
+    """
+    彩色线条（导航蓝线、彩色路线、彩色线划图）的道路提取。
+
+    这类图里"路"是靠**颜色**区分的，不是靠明暗：蓝线在灰度上和浅灰背景只差十几级，
+    Otsu 一定切不准（要么把文字切进去，要么整条线漏掉）。
+    所以直接看饱和度：max(R,G,B)-min(R,G,B) 大的像素 = 彩色线条。
+
+    三个补丁：
+      · 先膨胀 1px，接住抗锯齿造成的 1px 断口；
+      · 去掉"小而实心"的色块（站点圆点、图钉）；
+      · 扣掉"厚块的彩色区域"（彩色地块、彩色建筑填充）。
+    """
+    a = rgb.astype(np.int16)
+    chroma = a.max(axis=2) - a.min(axis=2)
+    mask = chroma > int(p.get("color_chroma") or 45)
+
+    mask = _box_max(mask, 3)                          # 膨胀 1px 补抗锯齿断口
+    mask = _drop_blobs(mask, int(p.get("color_blob") or 16))
+
+    blk = int(p.get("color_block") or 11)
+    if blk > 1:
+        if blk % 2 == 0:
+            blk += 1
+        thick = _box_max(_box_min(mask, blk), blk)    # 只留厚度 ≥ blk 的彩色块
+        mask = mask & ~thick                          # 细长的彩色线条保留
+
+    # 线条被文字/图钉盖断的地方有几像素的缺口，先做一次闭运算搭桥
+    cl = int(p.get("color_close") or 9)
+    if cl > 1:
+        if cl % 2 == 0:
+            cl += 1
+        mask = _box_min(_box_max(mask, cl), cl)
+    return mask
+
+
+##########################################################################
+# core/morph.py    （294 行）
+##########################################################################
+# -*- coding: utf-8 -*-
+"""形态学与骨架：只用 numpy 实现的膨胀/腐蚀/闭运算、Zhang-Suen 细化、剪毛刺、去色块、去外框。"""
+import numpy as np
+
+def _box_max_f(a: np.ndarray, k: int) -> np.ndarray:
+    """浮点图的最大值滤波（灰度膨胀）"""
+    if k <= 1:
+        return a
+    r = k // 2
+    p = np.pad(a, r, mode="edge")
+    return np.lib.stride_tricks.sliding_window_view(p, (k, k)).max(axis=(-1, -2))
+
+
+def _box_min_f(a: np.ndarray, k: int) -> np.ndarray:
+    """浮点图的最小值滤波（灰度腐蚀）"""
+    if k <= 1:
+        return a
+    r = k // 2
+    p = np.pad(a, r, mode="edge")
+    return np.lib.stride_tricks.sliding_window_view(p, (k, k)).min(axis=(-1, -2))
+
+
+def _box_max(mask: np.ndarray, k: int) -> np.ndarray:
+    """方形核最大值滤波 = 膨胀；k 为核边长（奇数）"""
+    if k <= 1:
+        return mask
+    r = k // 2
+    p = np.pad(mask, r, mode="constant")
+    win = np.lib.stride_tricks.sliding_window_view(p, (k, k))
+    return win.max(axis=(-1, -2))
+
+
+def _box_min(mask: np.ndarray, k: int) -> np.ndarray:
+    """方形核最小值滤波 = 腐蚀"""
+    if k <= 1:
+        return mask
+    r = k // 2
+    p = np.pad(mask, r, mode="constant", constant_values=True)
+    win = np.lib.stride_tricks.sliding_window_view(p, (k, k))
+    return win.min(axis=(-1, -2))
+
+
+class _UF:
+    """并查集（路径压缩 + 按秩合并）"""
+
+    def __init__(self, n: int):
+        self.p = list(range(n))
+        self.r = [0] * n
+
+    def find(self, x: int) -> int:
+        p = self.p
+        while p[x] != x:
+            p[x] = p[p[x]]
+            x = p[x]
+        return x
+
+    def union(self, a: int, b: int) -> int:
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return ra
+        if self.r[ra] < self.r[rb]:
+            ra, rb = rb, ra
+        self.p[rb] = ra
+        if self.r[ra] == self.r[rb]:
+            self.r[ra] += 1
+        return ra
+
+
+def skeletonize(mask: np.ndarray) -> np.ndarray:
+    """Zhang-Suen 细化算法（向量化实现），把粗线段削成单像素骨架"""
+    img = mask.astype(np.uint8)
+    changed = True
+    while changed:
+        changed = False
+        for step in (0, 1):
+            p = np.pad(img, 1, mode="constant")
+            p2 = p[:-2, 1:-1]
+            p3 = p[:-2, 2:]
+            p4 = p[1:-1, 2:]
+            p5 = p[2:, 2:]
+            p6 = p[2:, 1:-1]
+            p7 = p[2:, :-2]
+            p8 = p[1:-1, :-2]
+            p9 = p[:-2, :-2]
+            seq = [p2, p3, p4, p5, p6, p7, p8, p9, p2]
+            b = sum(x.astype(np.uint8) for x in seq[:8])          # 邻居总数
+            a = sum(((seq[i] == 0) & (seq[i + 1] == 1)).astype(np.uint8)
+                    for i in range(8))                            # 0→1 跳变次数
+            if step == 0:
+                cond = ((img == 1) & (b >= 2) & (b <= 6) & (a == 1)
+                        & (p2 * p4 * p6 == 0) & (p4 * p6 * p8 == 0))
+            else:
+                cond = ((img == 1) & (b >= 2) & (b <= 6) & (a == 1)
+                        & (p2 * p4 * p8 == 0) & (p2 * p6 * p8 == 0))
+            if cond.any():
+                img[cond] = 0
+                changed = True
+    return img.astype(bool)
+
+
+def _degree_map(mask: np.ndarray) -> np.ndarray:
+    """统计每个前景像素在 8 邻域里的前景邻居数（0~8）"""
+    p = np.pad(mask.astype(np.uint8), 1, mode="constant")
+    h, w = mask.shape
+    s = np.zeros((h, w), dtype=np.uint8)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            s += p[1 + dy:1 + dy + h, 1 + dx:1 + dx + w]
+    return s
+
+
+def _prune_spurs(skel: np.ndarray, max_len: int, rounds: int = 3) -> np.ndarray:
+    """剪掉长度 < max_len 的毛刺支路，避免地图上的文字残渣变成假路口"""
+    if max_len <= 1:
+        return skel
+    skel = skel.copy()
+    h, w = skel.shape
+    for _ in range(rounds):
+        deg = _degree_map(skel)
+        ends = np.argwhere(skel & (deg == 1))
+        removed = 0
+        for y, x in ends:
+            if not skel[y, x]:
+                continue
+            path = [(y, x)]
+            prev, cur = None, (y, x)
+            hit_junction = False
+            for _ in range(max_len):
+                nxt = None
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        if dy == 0 and dx == 0:
+                            continue
+                        ny, nx = cur[0] + dy, cur[1] + dx
+                        if 0 <= ny < h and 0 <= nx < w and skel[ny, nx] and (ny, nx) != prev:
+                            nxt = (ny, nx)
+                            break
+                    if nxt:
+                        break
+                if nxt is None:
+                    break
+                if deg[nxt] >= 3:          # 走到岔路口了，说明这是根毛刺
+                    hit_junction = True
+                    break
+                path.append(nxt)
+                prev, cur = cur, nxt
+            if hit_junction:
+                for py, px in path:        # 整条毛刺擦掉
+                    skel[py, px] = False
+                removed += 1
+        if removed == 0:
+            break
+    return skel
+
+
+def _drop_blobs(mask: np.ndarray, blob_side: int = 16) -> np.ndarray:
+    """
+    去掉"实心小色块"：站点圆点、图钉、色块图例。
+    判据是"小而实心"——外接框不超过 blob_side，且填充率（面积/外接框）很高；
+    道路线条再短也是细长的，填充率很低，不会被误删。
+    """
+    h, w = mask.shape
+    seen = np.zeros((h, w), dtype=bool)
+    out = mask.copy()
+    ys, xs = np.nonzero(mask)
+    for y0, x0 in zip(ys.tolist(), xs.tolist()):
+        if seen[y0, x0]:
+            continue
+        stack = [(y0, x0)]
+        seen[y0, x0] = True
+        pix = []
+        ymin = ymax = y0
+        xmin = xmax = x0
+        while stack:
+            y, x = stack.pop()
+            pix.append((y, x))
+            ymin, ymax = min(ymin, y), max(ymax, y)
+            xmin, xmax = min(xmin, x), max(xmax, x)
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    ny, nx = y + dy, x + dx
+                    if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
+                        seen[ny, nx] = True
+                        stack.append((ny, nx))
+        bw, bh = xmax - xmin + 1, ymax - ymin + 1
+        fill = len(pix) / float(bw * bh)
+        if bw <= blob_side and bh <= blob_side and fill > 0.5 and len(pix) < blob_side ** 2:
+            for y, x in pix:                    # 小而实心 → 是标记点，不是路
+                out[y, x] = False
+    return out
+
+
+def _drop_compact(mask: np.ndarray, fill: float = 0.35, side_ratio: float = 0.30) -> np.ndarray:
+    """
+    去掉"紧凑的实心大块"：UI 黑条、白色气泡、城市按钮、大号文字。
+
+    和 _drop_blobs 的区别是这里不管绝对大小，只看形状：
+    外接框填充率高、且外接框边长不到图幅 side_ratio 的，就是一块"饼"，不是路。
+    道路再宽也是细长的，外接框填充率很低；一整片路网的外接框也很大，不会被误删。
+    """
+    h, w = mask.shape
+    limit = max(24, int(min(h, w) * side_ratio))
+    seen = np.zeros((h, w), dtype=bool)
+    out = mask.copy()
+    ys, xs = np.nonzero(mask)
+    for y0, x0 in zip(ys.tolist(), xs.tolist()):
+        if seen[y0, x0]:
+            continue
+        stack = [(y0, x0)]
+        seen[y0, x0] = True
+        pix = []
+        ymin = ymax = y0
+        xmin = xmax = x0
+        while stack:
+            y, x = stack.pop()
+            pix.append((y, x))
+            ymin, ymax = min(ymin, y), max(ymax, y)
+            xmin, xmax = min(xmin, x), max(xmax, x)
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    ny, nx = y + dy, x + dx
+                    if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
+                        seen[ny, nx] = True
+                        stack.append((ny, nx))
+        bw, bh = xmax - xmin + 1, ymax - ymin + 1
+        ratio = len(pix) / float(bw * bh)
+        if ratio >= fill and max(bw, bh) <= limit:
+            for y, x in pix:
+                out[y, x] = False
+    return out
+
+
+def _drop_frame(mask: np.ndarray, margin_ratio: float = 0.06) -> np.ndarray:
+    """
+    去掉"截图外框"：手机截图常带深色/黑色边框、圆角面板，二值化后会连成一整圈矩形。
+    骨架化之后这一圈会塌成"左上角 → 右下角"的假路，画出来就是一个横跨整张图的方框。
+
+    判据：与图像边缘相连的那个连通块，如果几乎全部像素都贴着边缘（内部像素占比 <25%），
+    而且外接框覆盖了 70% 以上的图幅，那它就是外框，不是路。
+    """
+    h, w = mask.shape
+    if h < 8 or w < 8:
+        return mask
+    border = np.concatenate([mask[0, :], mask[-1, :], mask[:, 0], mask[:, -1]])
+    if border.mean() < 0.45:                 # 边缘一圈基本没有"路"→ 不可能有外框
+        return mask
+    margin = max(6, int(min(w, h) * margin_ratio))
+    near = np.zeros((h, w), dtype=bool)
+    near[:margin, :] = True
+    near[-margin:, :] = True
+    near[:, :margin] = True
+    near[:, -margin:] = True
+
+    seen = np.zeros((h, w), dtype=bool)
+    seeds = []
+    for x in range(w):
+        for y in (0, h - 1):
+            if mask[y, x]:
+                seeds.append((y, x))
+    for y in range(h):
+        for x in (0, w - 1):
+            if mask[y, x]:
+                seeds.append((y, x))
+    out = mask.copy()
+    for y0, x0 in seeds:
+        if seen[y0, x0]:
+            continue
+        stack = [(y0, x0)]
+        seen[y0, x0] = True
+        pix = []
+        ymin = ymax = y0
+        xmin = xmax = x0
+        while stack:
+            y, x = stack.pop()
+            pix.append((y, x))
+            if y < ymin: ymin = y
+            if y > ymax: ymax = y
+            if x < xmin: xmin = x
+            if x > xmax: xmax = x
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    ny, nx = y + dy, x + dx
+                    if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
+                        seen[ny, nx] = True
+                        stack.append((ny, nx))
+        inner = sum(1 for (y, x) in pix if not near[y, x])
+        bw, bh = xmax - xmin + 1, ymax - ymin + 1
+        if (inner / float(len(pix)) < 0.25 and bw > 0.7 * w and bh > 0.7 * h):
+            for y, x in pix:                 # 整圈外框 → 全部清掉
+                out[y, x] = False
+    return out
+
+
+##########################################################################
+# core/network.py    （419 行）
+##########################################################################
+# -*- coding: utf-8 -*-
+"""像素路网 → 图结构：追踪端点/交叉口、合并近邻结点、收缩度 2 拐点、短边合并、边界裁剪、搭桥、子图裁剪。"""
+import numpy as np
+import math
+from .morph import (_box_max_f, _box_min_f, _box_max, _box_min, _UF, skeletonize, _degree_map, _prune_spurs, _drop_blobs, _drop_frame)
+from .masks import (_otsu, _map_region, _tile_road_mask, _white_road_mask, _color_mask)
+
+def _trace(skel: np.ndarray, w: int, h: int):
+    """把骨架像素图拆成「结点 + 路段折线」"""
+    pix = np.flatnonzero(skel.ravel())
+    pix_set = set(pix.tolist())
+    # 邻接表（8 邻域，排除对角冗余三角形）
+    adj: dict[int, list[int]] = {q: [] for q in pix_set}
+    for q in pix_set:
+        y, x = divmod(q, w)
+        for dy, dx in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+            ny, nx = y + dy, x + dx
+            if 0 <= ny < h and 0 <= nx < w:
+                r = ny * w + nx
+                if r in pix_set:
+                    if dy and dx and ((y + dy) * w + x in pix_set or y * w + (x + dx) in pix_set):
+                        continue
+                    adj[q].append(r)
+    deg = {q: len(v) for q, v in adj.items()}
+
+    # 结点像素：端点(度1) 和 交叉口(度≥3)
+    node_pix = [q for q, d in deg.items() if d != 2]
+    if not node_pix:                      # 整张图就是个环，没有路口
+        return [], []
+    key = {q: i for i, q in enumerate(node_pix)}
+    uf = _UF(len(node_pix))
+    qs = set(node_pix)
+    for q in node_pix:                    # 相邻的结点像素合成同一个结点
+        y, x = divmod(q, w)
+        for dy, dx in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+            r = (y + dy) * w + (x + dx)
+            if r in qs:
+                uf.union(key[q], key[r])
+    cluster_of = {}
+    members: dict[int, list[int]] = {}
+    for q in node_pix:
+        c = uf.find(key[q])
+        cluster_of[q] = c
+        members.setdefault(c, []).append(q)
+
+    nodes = []
+    cid_map = {}
+    for c, ms in members.items():
+        ys = [m // w for m in ms]
+        xs = [m % w for m in ms]
+        cid_map[c] = len(nodes)
+        nodes.append({"x": float(np.mean(xs)), "y": float(np.mean(ys)), "n": 0})
+
+    # 沿骨架追踪路段
+    used: set[tuple[int, int]] = set()
+    edges = []
+    for q in node_pix:
+        for nb in adj[q]:
+            if cluster_of.get(nb, -2) == cluster_of[q]:
+                continue                   # 同一结点内部，跳过
+            a, b = (q, nb) if q < nb else (nb, q)
+            if (a, b) in used:
+                continue
+            used.add((a, b))
+            pts = [q]
+            prev, cur = q, nb
+            while True:
+                pts.append(cur)
+                if cur in cluster_of:
+                    break
+                nxts = [r for r in adj[cur] if r != prev]
+                if not nxts:               # 理论上不会发生（度2必有后继）
+                    break
+                nxt = nxts[0]
+                used.add((min(cur, nxt), max(cur, nxt)))
+                prev, cur = cur, nxt
+            v = cluster_of.get(cur)
+            if v is None:
+                continue
+            u = cluster_of[q]
+            coords = [[float(pp % w), float(pp // w)] for pp in pts]
+            length = float(sum(math.dist(coords[i], coords[i + 1]) for i in range(len(coords) - 1)))
+            edges.append({"u": cid_map[u], "v": cid_map[v], "pts": coords, "len": length})
+
+    for e in edges:
+        nodes[e["u"]]["n"] += 1
+        if e["v"] != e["u"]:
+            nodes[e["v"]]["n"] += 1
+    return nodes, edges
+
+
+def _simplify(nodes: list, edges: list, snap: float, w: int, h: int):
+    """合并过近结点、去重边和自环、收缩度为 2 的中间点，最终只留下真正的路口"""
+    # --- 8.1 距离过近的结点合并
+    if nodes and snap > 0:
+        uf = _UF(len(nodes))
+        for i in range(len(nodes)):
+            for j in range(i + 1, len(nodes)):
+                if math.dist((nodes[i]["x"], nodes[i]["y"]), (nodes[j]["x"], nodes[j]["y"])) <= snap:
+                    uf.union(i, j)
+        remap = {}
+        for i in range(len(nodes)):
+            remap[i] = uf.find(i)
+        new_nodes = {}
+        for i, nd in enumerate(nodes):
+            r = remap[i]
+            if r not in new_nodes:
+                new_nodes[r] = {"x": nd["x"], "y": nd["y"], "n": 0}
+        order = {r: i for i, r in enumerate(sorted(new_nodes))}
+        nodes = [new_nodes[r] for r in sorted(new_nodes)]
+        for e in edges:
+            e["u"] = order[remap[e["u"]]]
+            e["v"] = order[remap[e["v"]]]
+
+    # --- 8.2 去自环、去重边（同一对结点只保留最短那条）
+    dedup = {}
+    for e in edges:
+        if e["u"] == e["v"]:
+            continue
+        k = (min(e["u"], e["v"]), max(e["u"], e["v"]))
+        if k not in dedup or e["len"] < dedup[k]["len"]:
+            if e["u"] > e["v"]:            # 统一方向：小 id 在前
+                e = {"u": e["v"], "v": e["u"], "pts": list(reversed(e["pts"])), "len": e["len"]}
+            dedup[k] = e
+    edges = list(dedup.values())
+
+    # --- 8.3 收缩度为 2 的结点（把两条路段拼成一条）
+    inc: dict[int, list[int]] = {i: [] for i in range(len(nodes))}
+    for ei, e in enumerate(edges):
+        inc[e["u"]].append(ei)
+        inc[e["v"]].append(ei)
+    alive = [True] * len(nodes)
+    edge_alive = [True] * len(edges)
+
+    changed = True
+    while changed:
+        changed = False
+        for v in range(len(nodes)):
+            if not alive[v]:
+                continue
+            es = [ei for ei in inc[v] if edge_alive[ei]]
+            if len(es) != 2 or es[0] == es[1]:
+                continue
+            e1, e2 = edges[es[0]], edges[es[1]]
+            # 把两条边都朝 v 汇聚后拼起来
+            p1 = e1["pts"] if e1["v"] == v else list(reversed(e1["pts"]))
+            p2 = e2["pts"] if e2["u"] == v else list(reversed(e2["pts"]))
+            a = e1["u"] if e1["v"] == v else e1["v"]
+            b = e2["v"] if e2["u"] == v else e2["u"]
+            if a == b:                     # 拼成环，保留它但不再收缩
+                continue
+            merged = {"u": a, "v": b, "pts": p1 + p2[1:], "len": e1["len"] + e2["len"]}
+            edge_alive[es[0]] = edge_alive[es[1]] = False
+            edges.append(merged)
+            edge_alive.append(True)
+            inc[a].append(len(edges) - 1)
+            inc[b].append(len(edges) - 1)
+            alive[v] = False
+            changed = True
+
+    keep_e = [e for ei, e in enumerate(edges) if edge_alive[ei]]
+    used = {e["u"] for e in keep_e} | {e["v"] for e in keep_e}
+    order = {old: i for i, old in enumerate(sorted(used))}
+    new_nodes = []
+    for old in sorted(used):
+        nd = nodes[old]
+        new_nodes.append({"id": order[old], "x": round(nd["x"], 2), "y": round(nd["y"], 2), "deg": 0})
+    new_edges = []
+    for e in keep_e:
+        new_edges.append({"u": order[e["u"]], "v": order[e["v"]], "pts": e["pts"],
+                          "len": round(e["len"], 2)})
+    deg = {nd["id"]: 0 for nd in new_nodes}
+    for e in new_edges:
+        deg[e["u"]] += 1
+        deg[e["v"]] += 1
+    for nd in new_nodes:
+        nd["deg"] = deg[nd["id"]]
+    return {"nodes": new_nodes, "edges": new_edges}
+
+
+def _contract_short(graph: dict, max_len: float) -> tuple[dict, int]:
+    """
+    把"太短的边"两端结点并成一个：路口在骨架上常被切成两个三岔（中间夹一条 15~30px 的短边），
+    合并后才是正常的一个四岔路口。合并 = 坐标取中点，边端点跟着挪，自环/重边丢掉。
+    """
+    if max_len <= 1:
+        return graph, 0
+    nodes = {n["id"]: dict(n) for n in graph["nodes"]}
+    edges = [dict(e) for e in graph["edges"]]
+    merged = 0
+    for _ in range(600):
+        deg = {k: 0 for k in nodes}
+        for e in edges:
+            if e["u"] in deg: deg[e["u"]] += 1
+            if e["v"] in deg: deg[e["v"]] += 1
+        pick = None
+        for e in edges:
+            if e["len"] <= max_len and deg.get(e["u"], 0) >= 2 and deg.get(e["v"], 0) >= 2:
+                pick = e
+                break
+        if pick is None:
+            break
+        u, v = pick["u"], pick["v"]
+        if deg[u] < deg[v]:                       # 并到度数大的一侧，保住原结点位置更稳
+            u, v = v, u
+        nx = (nodes[u]["x"] * deg[u] + nodes[v]["x"] * deg[v]) / float(deg[u] + deg[v])
+        ny = (nodes[u]["y"] * deg[u] + nodes[v]["y"] * deg[v]) / float(deg[u] + deg[v])
+        nodes[u]["x"], nodes[u]["y"] = round(nx, 1), round(ny, 1)
+        del nodes[v]
+        out = []
+        for e in edges:
+            if e is pick:
+                continue
+            if e["u"] == v and e["v"] == v:
+                continue
+            pts = [[float(q[0]), float(q[1])] for q in e["pts"]]
+            if e["u"] == v:
+                e["u"], pts[0] = u, [nodes[u]["x"], nodes[u]["y"]]
+            if e["v"] == v:
+                e["v"], pts[-1] = u, [nodes[u]["x"], nodes[u]["y"]]
+            if e["u"] == u:
+                pts[0] = [nodes[u]["x"], nodes[u]["y"]]
+            if e["v"] == u:
+                pts[-1] = [nodes[u]["x"], nodes[u]["y"]]
+            if e["u"] == e["v"]:
+                continue
+            e["pts"] = pts
+            e["len"] = round(sum(((pts[i+1][0]-pts[i][0])**2 + (pts[i+1][1]-pts[i][1])**2) ** 0.5
+                                 for i in range(len(pts)-1)), 2)
+            out.append(e)
+        # 同一条边只留一条（双线并成单线后会出现重边）
+        seen, ded = set(), []
+        for e in out:
+            k = (min(e["u"], e["v"]), max(e["u"], e["v"]))
+            if k in seen:
+                continue
+            seen.add(k)
+            ded.append(e)
+        edges = ded
+        merged += 1
+
+    order = sorted(nodes)
+    idx = {old: i for i, old in enumerate(order)}
+    return {
+        "nodes": [dict(nodes[o], id=idx[o]) for o in order],
+        "edges": [dict(e, u=idx[e["u"]], v=idx[e["v"]]) for e in edges],
+    }, merged
+
+
+def _trim_border(graph: dict, w: int, h: int, pad: float, ox: float = 0, oy: float = 0) -> dict:
+    """
+    剪掉贴着"有效画面边界"的路口（它们是被截图截断的路，不是真断头）。
+    坐标系可以是原图坐标：此时用 (ox, oy, w, h) 指出有效画面（裁剪框）在坐标系里的位置。
+    """
+    x0, y0, x1, y1 = ox + pad, oy + pad, ox + w - 1 - pad, oy + h - 1 - pad
+    keep = {nd["id"] for nd in graph["nodes"]
+            if x0 <= nd["x"] <= x1 and y0 <= nd["y"] <= y1}
+    if not keep:
+        return graph
+    nodes = [nd for nd in graph["nodes"] if nd["id"] in keep]
+    edges = [e for e in graph["edges"] if e["u"] in keep and e["v"] in keep]
+    if not nodes:
+        return graph
+    return _reindex(nodes, edges, {nd["id"]: i for i, nd in enumerate(nodes)})
+
+
+def _bridge_ends(graph: dict, max_dist: float, max_turn: float = 180.0) -> tuple[dict, int]:
+    """
+    端点搭桥：把两个"断头路"端点直接连起来。
+
+    截图里的路经常被文字、图钉、图例盖住，识别出来就断成几截，
+    每截两端都是度 1。这里把相距 < max_dist 的两个端点接上，把断口补回来。
+    做法是贪心：按距离从近到远配，一个端点只用一次，避免搭出蜘蛛网。
+
+    max_turn 用来限制"弯路"：只允许两个端头大致朝彼此延伸时才连
+    （默认 180 = 不限制，彩色线条模式沿用它；一般路网传 60~70 更安全，
+    否则会把两条平行断头横着连成一条不存在的路）。
+    """
+    if max_dist <= 0:
+        return graph, 0
+    import math
+
+    nodes, edges = graph["nodes"], graph["edges"]
+    deg = {i: 0 for i in range(len(nodes))}
+    for e in edges:
+        deg[e["u"]] += 1
+        deg[e["v"]] += 1
+    ends = [i for i in range(len(nodes)) if deg[i] == 1]
+
+    # 每个端头的"出边方向"：从邻居指向自己，也就是这条路往外伸的方向
+    outdir = {}
+    if max_turn < 180:
+        for e in edges:
+            if e["u"] in ends:
+                outdir[e["u"]] = (nodes[e["u"]], nodes[e["v"]])
+            if e["v"] in ends:
+                outdir[e["v"]] = (nodes[e["v"]], nodes[e["u"]])
+
+    def _ok(u: int, v: int) -> bool:
+        if max_turn >= 180 or u not in outdir or v not in outdir:
+            return True
+        (pu, qu), (pv, qv) = outdir[u], outdir[v]
+        du = (pu["x"] - qu["x"], pu["y"] - qu["y"])   # u 这条路往外伸的方向
+        dv = (pv["x"] - qv["x"], pv["y"] - qv["y"])   # v 这条路往外伸的方向
+        to_v = (pv["x"] - pu["x"], pv["y"] - pu["y"])  # u 指向 v
+        to_u = (-to_v[0], -to_v[1])                    # v 指向 u
+        lim = math.cos(math.radians(max_turn))
+        # 两端都要"朝着对方伸"，桥才像原来那条路
+        for d, t in ((du, to_v), (dv, to_u)):
+            nd = math.hypot(*d) or 1.0
+            nt = math.hypot(*t) or 1.0
+            if (d[0] * t[0] + d[1] * t[1]) / (nd * nt) < lim:
+                return False
+        return True
+
+    cand = []
+    for a in range(len(ends)):
+        for b in range(a + 1, len(ends)):
+            u, v = ends[a], ends[b]
+            d = ((nodes[u]["x"] - nodes[v]["x"]) ** 2 + (nodes[u]["y"] - nodes[v]["y"]) ** 2) ** 0.5
+            if d <= max_dist and _ok(u, v):
+                cand.append((d, u, v))
+    cand.sort()
+    used, added = set(), 0
+    for d, u, v in cand:
+        if u in used or v in used:
+            continue
+        used.add(u)
+        used.add(v)
+        edges.append({"u": u, "v": v,
+                      "pts": [[nodes[u]["x"], nodes[u]["y"]], [nodes[v]["x"], nodes[v]["y"]]],
+                      "len": round(d, 2), "bridged": True})
+        added += 1
+    return graph, added
+
+
+def _subgraph(graph: dict, max_nodes: int):
+    """从度最大的结点出发做 BFS，取一个规模可控的连通子图（相当于"框选一块街区"）"""
+    adj = _adj_of(graph)
+    start = max(adj, key=lambda v: len(adj[v]))
+    keep = [start]
+    seen = {start}
+    i = 0
+    while i < len(keep) and len(keep) < max_nodes:
+        v = keep[i]
+        i += 1
+        for u in adj[v]:
+            if u not in seen and len(keep) < max_nodes:
+                seen.add(u)
+                keep.append(u)
+    s = seen
+    nodes = [nd for nd in graph["nodes"] if nd["id"] in s]
+    edges = [e for e in graph["edges"] if e["u"] in s and e["v"] in s]
+    order = {nd["id"]: k for k, nd in enumerate(nodes)}
+    return _reindex(nodes, edges, order)
+
+
+def _reindex(nodes: list, edges: list, order: dict):
+    out_nodes = []
+    for nd in nodes:
+        out_nodes.append({"id": order[nd["id"]], "x": nd["x"], "y": nd["y"], "deg": 0})
+    out_edges = []
+    for e in edges:
+        out_edges.append({"u": order[e["u"]], "v": order[e["v"]], "pts": e["pts"], "len": e["len"]})
+    deg = {nd["id"]: 0 for nd in out_nodes}
+    for e in out_edges:
+        deg[e["u"]] += 1
+        deg[e["v"]] += 1
+    for nd in out_nodes:
+        nd["deg"] = deg[nd["id"]]
+    out_nodes.sort(key=lambda d: d["id"])
+    return {"nodes": out_nodes, "edges": out_edges}
+
+
+def _largest_component(graph: dict):
+    comps = _components(graph)
+    if len(comps) <= 1:
+        return graph
+    best = max(comps, key=len)
+    s = set(best)
+    nodes = [nd for nd in graph["nodes"] if nd["id"] in s]
+    edges = [e for e in graph["edges"] if e["u"] in s and e["v"] in s]
+    order = {nd["id"]: i for i, nd in enumerate(nodes)}
+    return _reindex(nodes, edges, order)
+
+
+def _components(graph: dict):
+    adj = _adj_of(graph)
+    seen = set()
+    comps = []
+    for s in adj:
+        if s in seen:
+            continue
+        stack = [s]
+        seen.add(s)
+        cur = []
+        while stack:
+            v = stack.pop()
+            cur.append(v)
+            for u in adj[v]:
+                if u not in seen:
+                    seen.add(u)
+                    stack.append(u)
+        comps.append(cur)
+    return comps
+
+
+def _adj_of(graph: dict):
+    adj = {nd["id"]: [] for nd in graph["nodes"]}
+    for e in graph["edges"]:
+        adj[e["u"]].append(e["v"])
+        adj[e["v"]].append(e["u"])
+    return adj
+
+
+def _count_components(graph: dict) -> int:
+    return len(_components(graph))
+
+
+##########################################################################
+# core/pixelgraph.py    （393 行）
+##########################################################################
+"""
+骨架像素图 → 用户点选的路口图。
+
+思路：骨架（1px 中心线）本身就是一张"像素图"，每个骨架像素是一点，
+八邻接相连。用户点的每个路口都吸附到最近的骨架像素上，然后从所有
+路口同时做一次广度优先搜索，每个像素归到离它最近的路口名下。
+两个不同主人的像素相邻处，就是这两个路口之间"沿着路"的一段，
+把它记成一条路段（长度＝两侧距离之和）。
+
+好处：不需要事先知道哪有路口；用户点几个点，就有几个结点，路段完全
+沿着识别出来的路走，不会出现"斜穿街区"的假连接。
+"""
+
+from collections import deque
+
+import numpy as np
+
+NEI = ((0, 1), (1, 0), (1, 1), (1, -1), (0, -1), (-1, 0), (-1, -1), (-1, 1))
+
+
+def _dist(a, b):
+    return float(np.hypot(a[0] - b[0], a[1] - b[1]))
+
+
+def _path_gap(p, q, step: int = 3) -> float:
+    """两条折线之间的平均距离（采样，不用两两全算）"""
+    if len(q) > 40:
+        q = q[:: max(1, len(q) // 40)]
+    tot, cnt = 0.0, 0
+    for i in range(0, len(p), step):
+        x, y = p[i]
+        d = min((x - qx) ** 2 + (y - qy) ** 2 for qx, qy in q)
+        tot += float(np.sqrt(d))
+        cnt += 1
+    return tot / max(cnt, 1)
+
+
+def _drop_slivers(edges: list, near: float = 16.0, gap: float = 9.0) -> list:
+    """
+    去掉"细缝小环"：路面上一道几像素的缝（斑马线、白色分隔线、文字压痕）
+    会让骨架在那里裂成两股，两股各走一趟，就成了"同一条路走了两遍"。
+
+    判据：两条路段的**两个端点都互相挨着**（< near），而且**中段也一直贴在一起**
+    （平均间距 < gap）——那就是同一条路的两股，只留长的那条。
+    真正的街区环路两侧至少隔着一个街区（几十像素），不会被误删。
+    """
+    edges = sorted(edges, key=lambda e: -e["len"])
+    deg = {}
+    for e in edges:
+        deg[e["u"]] = deg.get(e["u"], 0) + 1
+        deg[e["v"]] = deg.get(e["v"], 0) + 1
+    keep: list = []
+    for e in edges:
+        dup = False
+        for k in keep:
+            a1, b1 = e["pts"][0], e["pts"][-1]
+            a2, b2 = k["pts"][0], k["pts"][-1]
+            ends_close = (_dist(a1, a2) < near and _dist(b1, b2) < near) or \
+                         (_dist(a1, b2) < near and _dist(b1, a2) < near)
+            if not ends_close:
+                continue
+            if _path_gap(e["pts"], k["pts"]) < gap:
+                dup = True
+                break
+        if dup and (deg.get(e["u"], 0) <= 1 or deg.get(e["v"], 0) <= 1):
+            dup = False                   # 删了会把某个路口变成孤点 → 留着
+        if not dup:
+            keep.append(e)
+    return keep
+
+
+def _orient(pts: list, start):
+    """把折线摆成"从 start 出发"的方向；start 既不是头也不是尾就返回 None"""
+    a, b = pts[0], pts[-1]
+    if abs(a[0] - start[0]) < 1e-6 and abs(a[1] - start[1]) < 1e-6:
+        return list(pts)
+    if abs(b[0] - start[0]) < 1e-6 and abs(b[1] - start[1]) < 1e-6:
+        return list(reversed(pts))
+    return None
+
+
+def _split_shared_stretches(nodes: list, edges: list, same: float = 2.0, min_share: int = 8):
+    """
+    把"两条路段共用的那段路"拆出来，在分叉处补一个路口。
+
+    路口点在一个死胡同的尽头、或者点在了岔路口的上方几像素时，
+    从它通向外面的那段路会被两条路段**各走一遍**：
+        0→岔口→尽头  和  1→岔口→尽头
+    画出来就是"走到头，再沿原路退回来"。（这就是"同一个位置只有 1 个点却重复"的原因。）
+
+    做法：找出从同一个路口出发、前 min_share 个像素完全重合的两条路段，
+    在分开的那个像素处建一个新路口 J，共有段变成 路口→J，两条路的剩余部分挂到 J 上。
+    这样尽头那个路口就只剩一条路（度 1）—— 图上也就不会再有回路经过它，
+    求解器会直接告诉你"这条路网不存在回路/路径"，而不是硬画一条来回走的路。
+    """
+    if not edges:
+        return nodes, edges, 0
+    total = 0
+    for _ in range(12):                       # 一段路可能同时跟两三条路共用，反复拆到没有为止
+        nodes, edges, made = _split_once(nodes, edges, same, min_share)
+        total += made
+        if not made:
+            break
+    return nodes, edges, total
+
+
+def _split_once(nodes: list, edges: list, same: float = 2.0, min_share: int = 8):
+    if not edges:
+        return nodes, edges, 0
+    made = 0
+    by_node = {}
+    for idx, e in enumerate(edges):
+        by_node.setdefault(e["u"], []).append(idx)
+        by_node.setdefault(e["v"], []).append(idx)
+
+    consumed = set()
+    new_edges = []
+    extra_nodes = []
+    for nid, idxs in by_node.items():
+        if len(idxs) < 2:
+            continue
+        origin = (nodes[nid]["x"], nodes[nid]["y"])
+        oriented = []
+        for idx in idxs:
+            if idx in consumed:
+                continue
+            o = _orient(edges[idx]["pts"], origin)
+            if o is not None:
+                oriented.append((idx, o))
+        used = set()
+        for a in range(len(oriented)):
+            i1, p1 = oriented[a]
+            if i1 in used:
+                continue
+            for b in range(a + 1, len(oriented)):
+                i2, p2 = oriented[b]
+                if i2 in used or i2 == i1:
+                    continue
+                k = 0
+                while k < min(len(p1), len(p2)):
+                    if abs(p1[k][0] - p2[k][0]) > same or abs(p1[k][1] - p2[k][1]) > same:
+                        break
+                    k += 1
+                if k < min_share:
+                    continue
+                # 共用到第 k-1 个点，分叉点就是那个点
+                jx, jy = p1[k - 1]
+                jid = len(nodes) + len(extra_nodes)
+                extra_nodes.append({"id": jid, "x": jx, "y": jy, "deg": 0})
+                new_edges.append({"u": nid, "v": jid, "pts": p1[:k],
+                                  "len": round(_plen(p1[:k]), 2)})
+                for idx, p in ((i1, p1), (i2, p2)):
+                    rest = p[k - 1:]
+                    e = edges[idx]
+                    other = e["v"] if e["u"] == nid else e["u"]
+                    new_edges.append({"u": jid, "v": other, "pts": rest,
+                                      "len": round(_plen(rest), 2)})
+                    used.add(idx)
+                    consumed.add(idx)
+                made += 1
+                break
+    if not made:
+        return nodes, edges, 0
+    kept = [e for idx, e in enumerate(edges) if idx not in consumed]
+    out_nodes = [dict(n) for n in nodes] + extra_nodes
+    old_ids = [n["id"] for n in out_nodes]
+    remap = {oid: i for i, oid in enumerate(old_ids)}
+    for i, n in enumerate(out_nodes):
+        n["id"] = i
+    out_edges = [dict(e, u=remap[e["u"]], v=remap[e["v"]]) for e in kept + new_edges]
+    return out_nodes, out_edges, made
+
+
+def _plen(pts: list) -> float:
+    tot = 0.0
+    for k in range(1, len(pts)):
+        tot += float(np.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]))
+    return tot
+
+
+def _collapse_loops(nodes: list, edges: list, close: float = 18.0, stretch: float = 3.0):
+    """
+    把"两端几乎重合、中间却绕一大圈"的路段并成一个路口。
+
+    骨架在某处裂成两股（路面上一道缝、一个白点、一段文字压痕）时，
+    两股在末端重新汇合，于是会出现一条"从 A 出发、绕一大圈又回到 A 旁边"的路段
+    —— 画在图上就是同一条路被走上去又走下来。它不可能是真路：
+    两点相距不到 18px，路段却有它的好几倍长。
+
+    处理：端点并成一个路口，这条环状路段删掉。
+    真正的回头路（尽头掉头那种）长度不会比端点距离大这么多倍，不受影响。
+    """
+    if not edges:
+        return nodes, edges, 0
+    parent = {n["id"]: n["id"] for n in nodes}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    drop = set()
+    merged = 0
+    for idx, e in enumerate(edges):
+        a, b = nodes[e["u"]], nodes[e["v"]]
+        d = ((a["x"] - b["x"]) ** 2 + (a["y"] - b["y"]) ** 2) ** 0.5
+        if d < close and e["len"] > stretch * max(d, 8.0):
+            drop.add(idx)
+            union(e["u"], e["v"])
+            merged += 1
+
+    if not merged:
+        return nodes, edges, 0
+
+    keep_nodes = []
+    remap = {}
+    for n in nodes:
+        r = find(n["id"])
+        if r not in remap:
+            remap[r] = len(keep_nodes)
+            keep_nodes.append(dict(n))
+        remap[n["id"]] = remap[r]
+    for i, n in enumerate(keep_nodes):
+        n["id"] = i
+    new_edges = []
+    seen = set()
+    for idx, e in enumerate(edges):
+        if idx in drop:
+            continue
+        u, v = remap[e["u"]], remap[e["v"]]
+        if u == v:
+            continue
+        key = (min(u, v), max(u, v))
+        if key in seen:
+            continue
+        seen.add(key)
+        new_edges.append({"u": u, "v": v, "pts": e["pts"], "len": e["len"]})
+    for n in keep_nodes:
+        n["deg"] = 0
+    for e in new_edges:
+        keep_nodes[e["u"]]["deg"] += 1
+        keep_nodes[e["v"]]["deg"] += 1
+    alive = {e["u"] for e in new_edges} | {e["v"] for e in new_edges}
+    keep_nodes = [n for n in keep_nodes if n["id"] in alive]
+    idx_map = {n["id"]: i for i, n in enumerate(keep_nodes)}
+    for i, n in enumerate(keep_nodes):
+        n["id"] = i
+    new_edges = [dict(e, u=idx_map[e["u"]], v=idx_map[e["v"]]) for e in new_edges]
+    return keep_nodes, new_edges, merged
+
+
+def build(skel: np.ndarray, points, tol: float = 14.0, offset=(0, 0)):
+    """
+    skel   : bool 数组 (h, w)，局部坐标系下的骨架
+    points : 用户点的路口 [[x, y], ...]，与 offset 同一坐标系
+    tol    : 点到骨架的最大吸附距离（px），超过就认为这点没点在路上
+    offset : (ox, oy)，把局部坐标换算成用户坐标系（原图坐标）
+
+    返回 {"nodes", "edges", "snapped", "dropped"}
+    """
+    ox, oy = offset
+    h, w = skel.shape
+    ys, xs = np.nonzero(skel)
+    if len(xs) == 0:
+        return {"nodes": [], "edges": [], "snapped": [], "dropped": list(range(len(points)))}
+
+    px = np.stack([xs, ys], axis=1).astype(float)          # (N, 2) 每根骨像素的 (x, y)
+    idx_of = {}
+    for i in range(len(xs)):
+        idx_of[(int(ys[i]), int(xs[i]))] = i
+
+    # 1) 点 → 最近的骨架像素
+    owner_of = {}                 # 像素序号 → 节点编号
+    node_px = []                  # 节点编号 → 像素序号
+    snapped, dropped = [], []
+    for k, pt in enumerate(points):
+        qx, qy = float(pt[0]) - ox, float(pt[1]) - oy
+        d2 = (px[:, 0] - qx) ** 2 + (px[:, 1] - qy) ** 2
+        j = int(np.argmin(d2))
+        dist = float(np.sqrt(d2[j]))
+        if dist > tol:
+            dropped.append(k)
+            snapped.append(None)
+            continue
+        if j in owner_of:                     # 吸到同一根像素上＝重复点
+            snapped.append(owner_of[j])
+            continue
+        # 两次点在几乎同一个位置（差几像素）也算同一个路口：
+        # 否则会在同一个路口上长两个结点，它们的路段并排挨着，
+        # 求解时就会"从这一个上去、从那一个下来"，看起来像同一条路走了两遍。
+        near_id = None
+        for nid2, j2 in enumerate(node_px):
+            if (px[j2, 0] - px[j, 0]) ** 2 + (px[j2, 1] - px[j, 1]) ** 2 <= 12.0 ** 2:
+                near_id = nid2
+                break
+        if near_id is not None:
+            snapped.append(near_id)
+            continue
+        nid = len(node_px)
+        owner_of[j] = nid
+        node_px.append(j)
+        snapped.append(nid)
+
+    if not node_px:
+        return {"nodes": [], "edges": [], "snapped": snapped, "dropped": dropped}
+
+    # 2) 多源 BFS：每个骨像素归给最近的路口
+    n_px = len(xs)
+    owner = np.full(n_px, -1, dtype=np.int32)
+    dist = np.full(n_px, 1 << 30, dtype=np.int32)
+    parent = np.full(n_px, -1, dtype=np.int32)
+    dq = deque()
+    for nid, j in enumerate(node_px):
+        owner[j] = nid
+        dist[j] = 0
+        dq.append(j)
+    while dq:
+        i = dq.popleft()
+        y, x = int(ys[i]), int(xs[i])
+        for dy, dx in NEI:
+            ny, nx = y + dy, x + dx
+            j = idx_of.get((ny, nx))
+            if j is None:
+                continue
+            nd = dist[i] + (2 if dy and dx else 1)      # 对角走一格算 1.41
+            if dist[j] > nd:
+                dist[j] = nd
+                owner[j] = owner[i]
+                parent[j] = i
+                dq.append(j)
+
+    # 3) 找"两个主人碰头"的像素对，每个路口对只留最短的一条
+    best = {}
+    for i in range(n_px):
+        y, x = int(ys[i]), int(xs[i])
+        for dy, dx in NEI:
+            j = idx_of.get((y + dy, x + dx))
+            if j is None:
+                continue
+            a, b = int(owner[i]), int(owner[j])
+            if a == b or a < 0 or b < 0:
+                continue
+            key = (a, b) if a < b else (b, a)
+            total = int(dist[i]) + int(dist[j]) + (2 if dy and dx else 1)
+            # i 归 key[0]、j 归 key[1]，后面拼折线时方向才对得上
+            pi, pj = (i, j) if a < b else (j, i)
+            if key not in best or total < best[key][0]:
+                best[key] = (total, pi, pj)
+
+    def _walk(i: int) -> list:
+        """沿 BFS 父链走回自己那侧的端点，返回 (x, y) 序列（从路口出发）"""
+        out = []
+        while i >= 0:
+            out.append((int(xs[i]) + ox, int(ys[i]) + oy))
+            i = int(parent[i])
+        return out
+
+    nodes = []
+    for nid, j in enumerate(node_px):
+        nodes.append({"id": nid, "x": round(float(xs[j]) + ox, 1),
+                      "y": round(float(ys[j]) + oy, 1), "deg": 0})
+    edges = []
+    for (a, b), (total, i, j) in sorted(best.items(), key=lambda kv: kv[1][0]):
+        left = _walk(i)[::-1]        # a → 碰头处
+        right = _walk(j)             # 碰头处 → b
+        pts = [[float(p[0]), float(p[1])] for p in left + right]
+        if len(pts) < 2:
+            continue
+        length = 0.0
+        for k in range(1, len(pts)):
+            length += float(np.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]))
+        edges.append({"u": a, "v": b, "pts": pts, "len": round(length, 2)})
+    raw_edges = len(edges)
+    edges = _drop_slivers(edges)          # 合并细缝小环，免得一条路被走两遍
+    slivers = raw_edges - len(edges)
+    nodes, edges, shared = _split_shared_stretches(nodes, edges)   # 两条路段共用的那段拆到岔路口
+    nodes, edges, loops = _collapse_loops(nodes, edges)   # 绕一大圈回到原地的假路段并成一点
+    slivers += loops
+    for nd in nodes:
+        nd["deg"] = 0
+    for e in edges:
+        nodes[e["u"]]["deg"] += 1
+        nodes[e["v"]]["deg"] += 1
+
+    return {"nodes": nodes, "edges": edges, "snapped": snapped, "dropped": dropped,
+            "slivers": slivers, "shared": shared}
+
+
+##########################################################################
+# core/graph.py    （201 行）
+##########################################################################
+# -*- coding: utf-8 -*-
+"""
+graph.py —— 汉密尔顿问题的"先验判定"工具
+
+汉密尔顿回路是 NP 完全问题，但很多"无解"在搜索前就能算出来，
+所以先做一轮廉价的结构判定，避免盲搜：
+
+  · 连通性        —— 不连通必然无解（回路、路径都无解）
+  · 最小度        —— 有度 1 的结点（断头路）不可能有回路
+  · 割点          —— 存在割点的图不可能有汉密尔顿回路（回路要求 2-连通）
+  · 二部划分      —— 二部图两侧点数不等 → 无回路；差超过 1 → 无路径
+  · 2-核          —— 反复剥掉度 < 2 的点，剩下的规模作为回路的上界
+"""
+from __future__ import annotations
+
+import sys
+from collections import deque
+
+
+def build_adj(n: int, edges: list) -> list[list[int]]:
+    """由边表构造邻接表（无向、去重）"""
+    adj = [set() for _ in range(n)]
+    for e in edges:
+        u, v = e["u"], e["v"]
+        if u != v:
+            adj[u].add(v)
+            adj[v].add(u)
+    return [sorted(s) for s in adj]
+
+
+def components(n: int, adj: list[list[int]]) -> list[list[int]]:
+    """连通分量"""
+    seen = [False] * n
+    comps = []
+    for s in range(n):
+        if seen[s]:
+            continue
+        seen[s] = True
+        q = deque([s])
+        cur = []
+        while q:
+            v = q.popleft()
+            cur.append(v)
+            for u in adj[v]:
+                if not seen[u]:
+                    seen[u] = True
+                    q.append(u)
+        comps.append(cur)
+    return comps
+
+
+def articulation_points(n: int, adj: list[list[int]]) -> list[int]:
+    """割点（Tarjan，迭代写法，避免递归深度问题）"""
+    if n == 0:
+        return []
+    disc = [-1] * n
+    low = [0] * n
+    parent = [-1] * n
+    cut = [False] * n
+    timer = 0
+    for root in range(n):
+        if disc[root] != -1:
+            continue
+        root_children = 0
+        stack = [(root, 0)]
+        disc[root] = low[root] = timer
+        timer += 1
+        while stack:
+            v, i = stack.pop()
+            if i < len(adj[v]):
+                stack.append((v, i + 1))
+                u = adj[v][i]
+                if disc[u] == -1:
+                    parent[u] = v
+                    if v == root:
+                        root_children += 1
+                    disc[u] = low[u] = timer
+                    timer += 1
+                    stack.append((u, 0))
+                elif u != parent[v]:
+                    low[v] = min(low[v], disc[u])
+            else:
+                if v != root:
+                    p = parent[v]
+                    low[p] = min(low[p], low[v])
+                    # 根结点是否割点由 root_children 决定，这里排除根避免误判
+                    if low[v] >= disc[p] and p != root:
+                        cut[p] = True
+        if root_children > 1:
+            cut[root] = True
+    return [i for i in range(n) if cut[i]]
+
+
+def bipartition(n: int, adj: list[list[int]]):
+    """二部图判定，返回 (是否二部, 两个色类)；非二部时返回 (False, None)"""
+    color = [-1] * n
+    side_a, side_b = [], []
+    for s in range(n):
+        if color[s] != -1:
+            continue
+        color[s] = 0
+        q = deque([s])
+        while q:
+            v = q.popleft()
+            (side_a if color[v] == 0 else side_b).append(v)
+            for u in adj[v]:
+                if color[u] == -1:
+                    color[u] = color[v] ^ 1
+                    q.append(u)
+                elif color[u] == color[v]:
+                    return False, None
+    return True, (side_a, side_b)
+
+
+def two_core(n: int, adj: list[list[int]]) -> list[int]:
+    """反复剥掉度数 < 2 的点，返回 2-核内的结点集合"""
+    deg = [len(a) for a in adj]
+    alive = [True] * n
+    q = deque(i for i in range(n) if deg[i] < 2)
+    while q:
+        v = q.popleft()
+        if not alive[v]:
+            continue
+        alive[v] = False
+        for u in adj[v]:
+            if alive[u]:
+                deg[u] -= 1
+                if deg[u] < 2:
+                    q.append(u)
+    return [i for i in range(n) if alive[i]]
+
+
+def diagnose(n: int, adj: list[list[int]]) -> dict:
+    """
+    综合诊断，返回可直接展示给用户的结论：
+      cycle_ok / cycle_reason / path_ok / path_reason 以及各项指标
+    """
+    degs = [len(a) for a in adj]
+    comps = components(n, adj)
+    cut = articulation_points(n, adj)
+    is_bip, sides = bipartition(n, adj)
+    core = two_core(n, adj)
+
+    info = {
+        "node_count": n,
+        "edge_count": sum(degs) // 2,
+        "degree_min": min(degs) if degs else 0,
+        "degree_max": max(degs) if degs else 0,
+        "degree_one": sum(1 for d in degs if d == 1),
+        "component_count": len(comps),
+        "largest_component": max((len(c) for c in comps), default=0),
+        "articulation_count": len(cut),
+        "articulation_nodes": cut[:12],
+        "is_bipartite": is_bip,
+        "bipartition": (len(sides[0]), len(sides[1])) if is_bip else None,
+        "two_core_size": len(core),
+        "cycle_possible": True,
+        "cycle_reason": "",
+        "path_possible": True,
+        "path_reason": "",
+    }
+
+    # ---- 回路判定 ----
+    if n < 3:
+        info["cycle_possible"] = False
+        info["cycle_reason"] = "路口少于 3 个，构不成回路"
+    elif len(comps) > 1:
+        info["cycle_possible"] = False
+        info["cycle_reason"] = f"路网分成 {len(comps)} 块互不连通的区域，回路不可能同时覆盖"
+    elif info["degree_one"] > 0:
+        info["cycle_possible"] = False
+        info["cycle_reason"] = f"存在 {info['degree_one']} 个断头路（度=1），回路必须经过每个路口两次以上"
+    elif cut:
+        info["cycle_possible"] = False
+        info["cycle_reason"] = f"存在 {len(cut)} 个割点（独立的桥梁路口），回路要求图为 2-连通"
+    elif is_bip and len(sides[0]) != len(sides[1]):
+        info["cycle_possible"] = False
+        info["cycle_reason"] = f"这是二部图，两侧点数 {len(sides[0])}:{len(sides[1])} 不等，回路不可能存在"
+
+    # ---- 路径判定 ----
+    if n < 2:
+        info["path_possible"] = False
+        info["path_reason"] = "只有一个路口，无需路径"
+    elif len(comps) > 1:
+        info["path_possible"] = False
+        info["path_reason"] = f"路网分成 {len(comps)} 块互不连通的区域，单条路径无法全部走遍"
+    elif info["degree_one"] > 2:
+        info["path_possible"] = False
+        info["path_reason"] = (f"存在 {info['degree_one']} 个断头路（度=1），"
+                               f"而一条路径最多只有两个端点，剩下的死路必然被漏掉")
+    elif is_bip and abs(len(sides[0]) - len(sides[1])) > 1:
+        info["path_possible"] = False
+        info["path_reason"] = (f"这是二部图，两侧点数 {len(sides[0])}:{len(sides[1])} "
+                               f"相差超过 1，任何路径都走不完")
+
+    if info["cycle_possible"]:
+        info["cycle_reason"] = "结构上没有明显障碍，但存在性仍需搜索确认（NP 完全问题）"
+    if info["path_possible"]:
+        info["path_reason"] = "结构上没有明显障碍，但存在性仍需搜索确认"
+    return info
+
+
+##########################################################################
+# core/hamilton.py    （492 行）
+##########################################################################
+# -*- coding: utf-8 -*-
+"""
+hamilton.py —— 汉密尔顿回路 / 路径求解
+
+三种求解器，按规模自动选择：
+
+  1. exact()     回溯搜索 + 三重剪枝（Warnsdorff 排序 / 连通性剪枝 / 死路剪枝）
+                 规模不大时能在毫秒级给出结果，搜完仍无解 = 证明不存在
+  2. greedy()    随机化 Warnsdorff 贪心，带重启，适合上百结点的大路网
+  3. repair()    贪心解修补：端点延伸 + 中间插点 + Pósa 旋转（把长路径拧成环）
+
+术语：
+  · 汉密尔顿路径：经过每个路口恰好一次，不要求回到起点
+  · 汉密尔顿回路：在路径基础上还要回到起点（更严格，很多路网根本不存在）
+"""
+from __future__ import annotations
+
+import random
+import sys
+import time
+
+sys.setrecursionlimit(20000)
+
+
+class _Timeout(Exception):
+    """内部用于超时跳出递归"""
+
+
+class HamiltonSolver:
+    def __init__(self, n: int, adj: list[list[int]]):
+        self.n = n
+        self.adj = [sorted(set(a)) for a in adj]
+        self.nb = [set(a) for a in self.adj]
+        self.expansions = 0            # 搜索展开的结点数（衡量搜索规模）
+
+    # ------------------------------------------------------------------ 精确解
+    def exact(self, closed: bool, time_limit: float = 5.0, start: int | None = None):
+        """
+        返回 (order 或 None, status)
+        status: "found" | "exhausted"（搜完确实不存在） | "timeout"
+
+        start 指定时只从这个点出发搜（用户可以手动选起点）；不给就按度数从小到大
+        把所有起点都试一遍——必须全试过才能说"穷尽了"，只试几个会误判不存在。
+        """
+        if self.n == 1:
+            return ([0] if closed else [0]), "found"
+        deadline = time.monotonic() + max(0.05, time_limit)
+        self.expansions = 0
+        if start is not None and 0 <= start < self.n:
+            if not self.adj[start]:
+                return None, "exhausted"
+            try:
+                res = self._dfs(start, closed, deadline)
+            except _Timeout:
+                return None, "timeout"
+            return (res, "found") if res is not None else (None, "exhausted")
+        # 起点按度数从小到大试：度数小的点约束最强，剪枝最狠
+        order = sorted(range(self.n), key=lambda v: len(self.adj[v]))
+        for s in order:
+            if len(self.adj[s]) == 0:
+                continue
+            if time.monotonic() > deadline:
+                return None, "timeout"
+            try:
+                res = self._dfs(s, closed, deadline)
+            except _Timeout:
+                return None, "timeout"
+            if res is not None:
+                return res, "found"
+        return None, "exhausted"
+
+    def _dfs(self, start: int, closed: bool, deadline: float):
+        n, adj, nb = self.n, self.adj, self.nb
+        path = [start]
+        inpath = [False] * n
+        inpath[start] = True
+
+        def avail(u: int, cur: int) -> int:
+            """u 还有几个"能走"的邻居：未访问的点 + 当前点 cur"""
+            c = 0
+            for x in adj[u]:
+                if x == cur or not inpath[x]:
+                    c += 1
+            return c
+
+        def connected_ok(cur: int) -> bool:
+            """未访问点连同当前点必须整体连通，否则立刻剪掉"""
+            need = n - len(path)
+            if need <= 1:
+                return True
+            seen = {cur}
+            stack = [cur]
+            got = 0
+            while stack:
+                x = stack.pop()
+                for y in adj[x]:
+                    if y in seen or (inpath[y] and y != cur):
+                        continue
+                    seen.add(y)
+                    stack.append(y)
+                    if not inpath[y]:
+                        got += 1
+            return got >= need
+
+        def rec(cur: int):
+            self.expansions += 1
+            if self.expansions % 256 == 0 and time.monotonic() > deadline:
+                raise _Timeout
+            if len(path) == n:
+                return (not closed) or (start in nb[cur])
+            if not connected_ok(cur):
+                return False
+            # 候选排序：先走"出口最少"的点（Warnsdorff 规则）
+            scored = []
+            for u in adj[cur]:
+                if inpath[u]:
+                    continue
+                a = avail(u, cur)
+                if a == 0 and len(path) < n - 1:
+                    continue                          # 走进去就是死路
+                scored.append((a, u))
+            scored.sort()
+            for _, u in scored:
+                inpath[u] = True
+                path.append(u)
+                if rec(u):
+                    return True
+                path.pop()
+                inpath[u] = False
+            return False
+
+        return list(path) if rec(start) else None
+
+    # ------------------------------------------------------------------ 贪心解
+    def greedy(self, start: int | None = None, rng: random.Random | None = None) -> list[int]:
+        """随机化 Warnsdorff：每次在"出口最少"的候选里挑，带一定概率次优解"""
+        rng = rng or random.Random(0)
+        n, adj = self.n, self.adj
+        if start is None:
+            start = min(range(n), key=lambda v: (len(adj[v]), rng.random()))
+        path = [start]
+        used = [False] * n
+        used[start] = True
+        cur = start
+        while len(path) < n:
+            cands = [u for u in adj[cur] if not used[u]]
+            if not cands:
+                break
+            scored = []
+            for u in cands:
+                c = 0
+                for x in adj[u]:
+                    if not used[x] and x != u:
+                        c += 1
+                scored.append((c, u))
+            scored.sort()
+            if len(scored) > 1 and rng.random() < 0.35:
+                pick = scored[rng.randrange(min(2, len(scored)))][1]
+            else:
+                pick = scored[0][1]
+            path.append(pick)
+            used[pick] = True
+            cur = pick
+        return path
+
+    def repair(self, path: list[int], want_cycle: bool = True):
+        """
+        修补贪心解：
+          · 端点延伸：把还没走过的点接到路径两端
+          · 中间插入：若某点与路径上相邻两点都相连，直接插进去
+          · Pósa 旋转：把长路径"拧"出一个能回到起点的端点，从而成环
+        """
+        n, nb = self.n, self.nb
+        path = list(path)
+        for _ in range(3):
+            used = set(path)
+            grew = False
+            # 端点延伸
+            for v in range(n):
+                if v in used:
+                    continue
+                if v in nb[path[-1]]:
+                    path.append(v)
+                    used.add(v)
+                    grew = True
+                elif v in nb[path[0]]:
+                    path.insert(0, v)
+                    used.add(v)
+                    grew = True
+            # 中间插入
+            i = 0
+            while i < len(path) - 1:
+                ins = None
+                for v in range(n):
+                    if v in used:
+                        continue
+                    if path[i] in nb[v] and path[i + 1] in nb[v]:
+                        ins = v
+                        break
+                if ins is not None:
+                    path.insert(i + 1, ins)
+                    used.add(ins)
+                    grew = True
+                    i += 1
+                i += 1
+            if not grew:
+                break
+
+        if want_cycle and len(path) == n:
+            cyc = self._posa(path)
+            if cyc:
+                return cyc
+        return path
+
+    def _posa(self, path: list[int], budget_s: float = 1.5):
+        """Pósa 旋转：从路径末端出发，找能"换头"的旋转，直到首尾相接"""
+        n, nb = self.n, self.nb
+        start = path[0]
+        seen = set()
+        stack = [path]
+        deadline = time.monotonic() + budget_s
+        tries = 0
+        while stack:
+            tries += 1
+            if tries > 30000 or (tries % 512 == 0 and time.monotonic() > deadline):
+                break
+            p = stack.pop()
+            end = p[-1]
+            if start in nb[end]:
+                return p                       # 首尾相连，成环
+            for i in range(len(p) - 1):
+                if p[i] in nb[end]:
+                    np_ = p[:i + 1] + p[:i:-1]  # v0..vi + vk..v(i+1)
+                    key = (np_[0], np_[-1], np_[1])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    stack.append(np_)
+        return None
+
+    # ------------------------------------------------------------------ 大规模
+    def heuristic(self, closed: bool, time_limit: float = 3.0, seed: int = 0,
+                  start: int | None = None):
+        """多轮随机贪心 + 修补，返回找到的最好结果和覆盖率"""
+        rng = random.Random(seed)
+        deadline = time.monotonic() + max(0.1, time_limit)
+        best: list[int] = []
+        rounds = 0
+        while time.monotonic() < deadline:
+            rounds += 1
+            p = self.greedy(start=start, rng=rng)
+            p = self.repair(p, want_cycle=closed)
+            p = self._rotate_to(p, start)       # 修补会在两端加东西，把起点转回第一位
+            if len(p) > len(best):
+                best = p
+                if len(best) == self.n and (not closed or best[0] in self.nb[best[-1]]):
+                    return best, rounds
+            if rounds > 400:                   # 防止小图上无意义地反复重启
+                break
+        return best, rounds
+
+    def _rotate_to(self, path: list[int], start: int | None) -> list[int]:
+        """路径里若有指定起点，旋转成以它为第一个点"""
+        if not path or start is None or start not in path:
+            return path
+        i = path.index(start)
+        return path[i:] + path[:i]
+
+    # ------------------------------------------------------------- 枚举全部解
+    def all_solutions(self, closed: bool = True, limit: int = 64,
+                      time_limit: float = 10.0, start: int | None = None) -> dict:
+        """
+        把能走出来的解全部列出来（最多 limit 条，最多 time_limit 秒）。
+
+        回路：固定从"度数最小的点"出发——任何回路都会经过它，旋转一下就能从它开头，
+              所以固定起点不会漏解，还能省掉 n 倍的重复搜索。
+        路径：每个点都可能是起点，所以逐个起点搜，最后按"正反/旋转去重"。
+
+        返回 {"solutions": [[...], ...], "capped": bool, "timed_out": bool,
+              "complete": bool（是否穷尽搜索、没有因为上限/超时中断）}
+        """
+        n = self.n
+        out, keys = [], set()
+        if n == 0:
+            return {"solutions": [], "capped": False, "timed_out": False, "complete": True}
+        if n == 1:
+            return {"solutions": [[0]], "capped": False, "timed_out": False, "complete": True}
+        deadline = time.monotonic() + max(0.1, time_limit)
+        self.expansions = 0
+        capped = False
+        timed_out = False
+
+        if start is not None and 0 <= start < n:
+            starts = [start]
+        elif closed:
+            starts = [min(range(n), key=lambda v: (len(self.adj[v]), v))]
+        else:
+            starts = sorted(range(n), key=lambda v: (len(self.adj[v]), v))
+
+        for s in starts:
+            if len(self.adj[s]) == 0:
+                continue
+            if len(out) >= limit:
+                capped = True
+                break
+            if time.monotonic() > deadline:
+                timed_out = True
+                break
+            try:
+                self._dfs_all(s, closed, deadline, limit, out, keys)
+            except _Timeout:
+                timed_out = True
+                break
+            if len(out) >= limit:
+                capped = True
+                break
+        return {"solutions": out, "capped": capped, "timed_out": timed_out,
+                "complete": not (capped or timed_out)}
+
+    def _canon(self, seq: list[int], closed: bool) -> tuple:
+        """把旋转 / 反向看成同一个解，返回一个可比较的键"""
+        seq = list(seq)
+        if closed:
+            i = seq.index(min(seq))
+            seq = seq[i:] + seq[:i]
+        r = [seq[0]] + list(reversed(seq[1:]))
+        return tuple(seq) if seq <= r else tuple(r)
+
+    def _dfs_all(self, start: int, closed: bool, deadline: float, limit: int,
+                 out: list, keys: set):
+        n, adj, nb = self.n, self.adj, self.nb
+        path = [start]
+        inpath = [False] * n
+        inpath[start] = True
+
+        def avail(u: int, cur: int) -> int:
+            c = 0
+            for x in adj[u]:
+                if x == cur or not inpath[x]:
+                    c += 1
+            return c
+
+        def connected_ok(cur: int) -> bool:
+            need = n - len(path)
+            if need <= 1:
+                return True
+            seen = {cur}
+            stack = [cur]
+            got = 0
+            while stack:
+                x = stack.pop()
+                for y in adj[x]:
+                    if y in seen or (inpath[y] and y != cur):
+                        continue
+                    seen.add(y)
+                    stack.append(y)
+                    if not inpath[y]:
+                        got += 1
+            return got >= need
+
+        def rec(cur: int):
+            self.expansions += 1
+            if self.expansions % 64 == 0:
+                if time.monotonic() > deadline:
+                    raise _Timeout
+            if len(out) >= limit:
+                return
+            if len(path) == n:
+                if closed and start not in nb[cur]:
+                    return
+                k = self._canon(path, closed)
+                if k not in keys:
+                    keys.add(k)
+                    out.append(list(path))
+                return
+            if not connected_ok(cur):
+                return
+            scored = []
+            for u in adj[cur]:
+                if inpath[u]:
+                    continue
+                a = avail(u, cur)
+                if a == 0 and len(path) < n - 1:
+                    continue
+                scored.append((a, u))
+            scored.sort()
+            for _, u in scored:
+                if len(out) >= limit:
+                    return
+                inpath[u] = True
+                path.append(u)
+                rec(u)
+                path.pop()
+                inpath[u] = False
+
+        rec(start)
+
+
+def solve(n: int, adj: list[list[int]], want: str = "auto", mode: str = "auto",
+          time_limit: float = 5.0, seed: int = 0, start: int | None = None) -> dict:
+    """
+    统一入口
+      want: cycle / path / auto（先试回路，不行退回路径）
+      mode: exact / heuristic / auto（结点数 ≤ 34 走精确解，否则启发式）
+      start: 指定起点（路口编号），不给则由求解器自己挑
+    返回值里的 proven 表示结论是否"被证明"：
+      proven=True 且 kind=none → 确实不存在（已穷尽搜索）
+      proven=False 且 kind=none → 只是时限内没找到，不能下结论
+    """
+    t0 = time.monotonic()
+    solver = HamiltonSolver(n, adj)
+    mode = (mode or "auto").lower()
+    want = (want or "auto").lower()
+    if start is not None and not (0 <= start < n):
+        start = None
+    if mode == "auto":
+        # 精确解在稀疏的真实路网上很快（几十个结点也就几十毫秒），阈值可以放宽
+        mode = "exact" if n <= 48 else "heuristic"
+
+    result = {
+        "kind": "none", "order": [], "closed": False,
+        "proven": False, "timed_out": False, "coverage": 0,
+        "nodes": n, "expansions": 0, "rounds": 0, "start": start,
+        "elapsed": 0.0, "mode": mode, "message": "",
+    }
+
+    target_cycle = want in ("cycle", "auto")
+    order, status = None, "none"
+    if mode == "exact":
+        order, status = solver.exact(target_cycle, time_limit, start)
+        if order is None and want == "auto" and status == "exhausted":
+            # 回路不存在，退而求路径
+            order, status2 = solver.exact(False, time_limit, start)
+            status = status2
+            target_cycle = False
+        if order is not None:
+            # 只有"这次确实按回路求的"才算回路。用户要的是路径（或回路不存在退回路径）时，
+            # 首尾恰好相邻也不能把那一小段画回去——那一段并没有走过，
+            # 画上去就成了凭空多出的一条边。
+            closed = bool(target_cycle) and len(order) > 1 and order[0] in solver.nb[order[-1]]
+            result.update(kind="cycle" if closed else "path",
+                          order=order, closed=closed, proven=True)
+            result["message"] = ("已找到汉密尔顿回路" if closed else "已找到汉密尔顿路径")
+        else:
+            result["proven"] = status == "exhausted"
+            result["timed_out"] = status == "timeout"
+            result["message"] = (
+                ("已穷尽搜索：该路网不存在汉密尔顿回路（有断头路或必经路口度数不够）"
+                 if want == "cycle" else
+                 "已穷尽搜索：该路网不存在汉密尔顿路径")
+                if status == "exhausted" else
+                "达到时间上限仍未判定，可提高时限或切到启发式")
+    else:
+        best, rounds = solver.heuristic(target_cycle, time_limit, seed, start)
+        result["rounds"] = rounds
+        # 启发式没走全时，用剩下的时间跑一次精确搜索：
+        # 追平能补全路线，搜完仍无解还能"证明"不存在，比给个部分解有用得多
+        remain = time_limit - (time.monotonic() - t0)
+        if len(best) < n and n <= 90 and remain > 0.5:
+            exact_solver = HamiltonSolver(n, adj)
+            order2, st2 = exact_solver.exact(False, remain, start)
+            result["expansions"] = exact_solver.expansions
+            if order2:
+                solved = solve(n, adj, want="path", mode="exact", time_limit=remain,
+                               seed=seed, start=start)
+                solved["rounds"] = rounds
+                solved["elapsed"] = round(time.monotonic() - t0, 3)
+                solved["message"] += "（启发式未走全，精确搜索补全）"
+                return solved
+            if st2 == "exhausted" and best:
+                result.update(kind="partial", order=best, coverage=len(best),
+                              proven=True,
+                              message=f"只覆盖了 {len(best)}/{n} 个路口；精确搜索已穷尽，"
+                                      f"该路网不存在走遍所有路口的路径")
+                result["elapsed"] = round(time.monotonic() - t0, 3)
+                return result
+        if len(best) == n:
+            closed = bool(target_cycle) and len(best) > 1 and best[0] in solver.nb[best[-1]]
+            result.update(kind="cycle" if closed else "path", order=best,
+                          closed=closed, proven=False, coverage=n,
+                          message="启发式找到完整" + ("回路" if closed else "路径") + "（未做穷尽证明）")
+        elif best:
+            result.update(kind="partial", order=best, coverage=len(best),
+                          message=f"只覆盖了 {len(best)}/{n} 个路口（启发式近似解）")
+        else:
+            result["message"] = "启发式没有搜索到可行路径"
+
+    result["elapsed"] = round(time.monotonic() - t0, 3)
+    result["expansions"] = solver.expansions
+    result["coverage"] = result["coverage"] or (len(result["order"]) if result["order"] else 0)
+    return result
+
+
+##########################################################################
+# 共 11 个 .py 文件 / 3015 行
+##########################################################################
